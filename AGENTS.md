@@ -14,7 +14,7 @@ It indexes local `.mp4`, `.avi`, and `.mkv` files from user-selected folders, ge
 - `.cargo/config.toml` — Windows linker configuration (`rust-lld.exe`).
 - `assets/icon.png` — Application window icon embedded at compile time.
 - `src/main.rs` — `eframe` window setup (`1280x820`, min `900x600`) and entry point.
-- `src/app.rs` — `MovieDbApp` (`eframe::App`), UI state, top action bar, movie card grid, modals (Watched Folders, Movie Details), status bar, and background scan polling.
+- `src/ui/` — All `egui` UI modules (`mod.rs` for `MovieDbApp` state/loop, `top_bar.rs`, `movie_card.rs` with virtualized `show_rows` grid, `modals.rs`, `status_bar.rs`).
 - `src/db.rs` — SQLite schema and queries (`movies.db` stored in OS local app data directory).
 - `src/scanner.rs` — Recursive media scanning (`walkdir`), `LibraryWatcher` (`notify`), and debounced background watcher thread (`std::sync::mpsc` + `egui::Context::request_repaint`).
 - `src/thumbnail.rs` — Thumbnail extraction/caching (`thumbnails/` in local app data directory).
@@ -48,6 +48,6 @@ cargo build --release
 2. **Respect Clippy & Compiler Lints**: `Cargo.toml` sets `correctness = "deny"` and `suspicious/style/complexity/perf = "warn"`. Use explicit `f32` literals (e.g., `1.0_f32`) for `egui` APIs to avoid `float_literal_f32_fallback` warnings.
 3. **Platform Gating**: Keep Windows-specific Win32/Shell/GDI code behind `#[cfg(target_os = "windows")]` or `#[cfg(windows)]`.
 4. **Error Handling**: Return `Result<_, AppError>` in backend modules and surface user-facing errors in `status_message` in `MovieDbApp` rather than panicking on runtime I/O or user actions.
-5. **UI Modularity**: When adding new panels or modals, keep rendering functions small and focused in `src/app.rs` (or split into `src/ui/` submodules if `app.rs` grows large).
+5. **UI Modularity**: Always put UI-related files in `src/ui/`, and keep rendering functions small and focused.
 6. **Git Hygiene**: Do not commit `target/`, local `.db` files, or generated thumbnails.
 7. **Project Rules (`rules.md`)**: Always follow the rules in `rules.md` — in particular, after successful changes, stage and commit them separately.
