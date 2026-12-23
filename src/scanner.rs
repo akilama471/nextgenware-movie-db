@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -86,12 +87,37 @@ pub fn scan_directory(dir_path: &str) -> Vec<ScannedMedia> {
     results
 }
 
-/// Scans all watched directories, updates SQLite, and generates missing thumbnails.
-pub fn scan_all_directories(
+/// Progressive events emitted during a background library scan.
+#[derive(Debug, Clone)]
+pub enum ScanProgress {
+    /// Phase 1 complete: all movies are indexed in SQLite and ready to display immediately.
+    Indexed(ScanSummary),
+    /// Phase 2 progress: a batch of missing thumbnails was generated.
+    ThumbnailsUpdated { generated: usize, total: usize },
+    /// Phase 2 complete: scanning and thumbnail generation finished.
+    Completed(ScanSummary),
+    /// An error occurred during scanning.
+    Error(String),
+}
+
+/// Scans all watched directories in two phases:
+/// 1. Fast file index + SQLite upsert, emitting `ScanProgress::Indexed` immediately.
+/// 2. Parallel thumbnail generation, emitting `ScanProgress::ThumbnailsUpdated` batches.
+pub fn scan_all_directories_progressive<F>(
     db: &Database,
     thumbnails_dir: &Path,
-) -> Result<ScanSummary, AppError> {
-    let dirs = db.list_directories()?;
+    on_event: F,
+) where
+    F: Fn(ScanProgress) + Sync,
+{
+    let dirs = match db.list_directories() {
+        Ok(d) => d,
+        Err(err) => {
+            on_event(ScanProgress::Error(err.to_string()));
+            return;
+        }
+    };
+
     let mut summary = ScanSummary {
         scanned_dirs: dirs.len(),
         total_found: 0,
@@ -103,20 +129,79 @@ pub fn scan_all_directories(
     for dir in &dirs {
         let found = scan_directory(&dir.path);
         summary.total_found += found.len();
-        let (added, removed) = db.upsert_scanned_movies(&dir.path, &found)?;
-        summary.newly_added += added;
-        summary.removed_missing += removed;
-    }
-
-    let missing = db.list_movies_missing_thumbnails()?;
-    for (movie_id, file_path) in missing {
-        if let Ok(Some(thumb)) = generate_thumbnail(Path::new(&file_path), thumbnails_dir) {
-            db.update_thumbnail_path(movie_id, &thumb.to_string_lossy())?;
-            summary.thumbnails_generated += 1;
+        match db.upsert_scanned_movies(&dir.path, &found) {
+            Ok((added, removed)) => {
+                summary.newly_added += added;
+                summary.removed_missing += removed;
+            }
+            Err(err) => {
+                on_event(ScanProgress::Error(err.to_string()));
+                return;
+            }
         }
     }
 
-    Ok(summary)
+    on_event(ScanProgress::Indexed(summary.clone()));
+
+    let missing = match db.list_movies_missing_thumbnails() {
+        Ok(m) => m,
+        Err(err) => {
+            on_event(ScanProgress::Error(err.to_string()));
+            return;
+        }
+    };
+
+    if missing.is_empty() {
+        on_event(ScanProgress::Completed(summary));
+        return;
+    }
+
+    if let Err(err) = std::fs::create_dir_all(thumbnails_dir) {
+        on_event(ScanProgress::Error(err.to_string()));
+        return;
+    }
+
+    let total = missing.len();
+    let next_idx = AtomicUsize::new(0);
+    let generated_count = AtomicUsize::new(0);
+    let processed_count = AtomicUsize::new(0);
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2)
+        .min(total);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let (movie_id, ref file_path) = missing[idx];
+                    if let Ok(Some(thumb)) = generate_thumbnail(Path::new(file_path), thumbnails_dir)
+                        && db
+                            .update_thumbnail_path(movie_id, &thumb.to_string_lossy())
+                            .is_ok()
+                    {
+                        generated_count.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let done = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if done.is_multiple_of(6) || done == total {
+                        on_event(ScanProgress::ThumbnailsUpdated {
+                            generated: generated_count.load(Ordering::Relaxed),
+                            total,
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    summary.thumbnails_generated = generated_count.load(Ordering::Relaxed);
+    on_event(ScanProgress::Completed(summary));
 }
 
 /// Watches configured directories for filesystem changes and triggers debounced rescans.
@@ -176,7 +261,7 @@ pub fn spawn_watcher_loop(
     db: Arc<Database>,
     thumbnails_dir: PathBuf,
     rx: mpsc::Receiver<()>,
-    result_tx: mpsc::Sender<Result<ScanSummary, String>>,
+    result_tx: mpsc::Sender<ScanProgress>,
     repaint_ctx: eframe::egui::Context,
 ) {
     std::thread::spawn(move || {
@@ -184,9 +269,10 @@ pub fn spawn_watcher_loop(
             std::thread::sleep(Duration::from_millis(800));
             while rx.try_recv().is_ok() {}
 
-            let res = scan_all_directories(&db, &thumbnails_dir).map_err(|e| e.to_string());
-            let _ = result_tx.send(res);
-            repaint_ctx.request_repaint();
+            scan_all_directories_progressive(&db, &thumbnails_dir, |event| {
+                let _ = result_tx.send(event);
+                repaint_ctx.request_repaint();
+            });
         }
     });
 }
