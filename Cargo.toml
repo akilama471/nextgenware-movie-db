@@ -11,6 +11,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
 [dependencies]
 eframe = "0.31"
 egui_extras = { version = "0.31", features = ["image"] }
