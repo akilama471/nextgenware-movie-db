@@ -283,3 +283,41 @@ fn now_unix() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_supported_media_extensions_case_insensitively() {
+        assert!(is_supported_media(Path::new("movie.mp4")));
+        assert!(is_supported_media(Path::new("Movie.MKV")));
+        assert!(is_supported_media(Path::new("clip.Avi")));
+        assert!(!is_supported_media(Path::new("notes.txt")));
+        assert!(!is_supported_media(Path::new("poster.png")));
+        assert!(!is_supported_media(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn scans_only_supported_media_in_directory() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "moviedb_scan_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sub = temp_root.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(temp_root.join("Inception.2010.mkv"), b"fake").unwrap();
+        std::fs::write(sub.join("Matrix (1999).mp4"), b"fake").unwrap();
+        std::fs::write(temp_root.join("readme.txt"), b"ignore").unwrap();
+
+        let scanned = scan_directory(&temp_root.to_string_lossy());
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned.iter().any(|m| m.title == "Inception" && m.year == Some(2010)));
+        assert!(scanned.iter().any(|m| m.title == "Matrix" && m.year == Some(1999)));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+}
