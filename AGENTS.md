@@ -50,3 +50,4 @@ cargo build --release
 4. **Error Handling**: Return `Result<_, AppError>` in backend modules and surface user-facing errors in `status_message` in `MovieDbApp` rather than panicking on runtime I/O or user actions.
 5. **UI Modularity**: When adding new panels or modals, keep rendering functions small and focused in `src/app.rs` (or split into `src/ui/` submodules if `app.rs` grows large).
 6. **Git Hygiene**: Do not commit `target/`, local `.db` files, or generated thumbnails.
+7. **Project Rules (`rules.md`)**: Always follow the rules in `rules.md` — in particular, after successful changes, stage and commit them separately.
