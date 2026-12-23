@@ -1,0 +1,446 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::AppError;
+use crate::models::{Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
+
+/// Scanned media metadata ready to be persisted into SQLite.
+#[derive(Debug, Clone)]
+pub struct ScannedMedia {
+    pub title: String,
+    pub year: Option<i32>,
+    pub file_name: String,
+    pub file_path: String,
+    pub directory_path: String,
+    pub extension: String,
+    pub file_size: i64,
+    pub added_at: i64,
+}
+
+/// Thread-safe SQLite database wrapper for the movie library.
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    /// Opens or creates the SQLite database at `db_path` and runs schema migrations.
+    pub fn open(db_path: &Path) -> Result<Self, AppError> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_in_memory() -> Result<Self, AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS watched_directories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                added_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS movies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                year INTEGER,
+                file_name TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                directory_path TEXT NOT NULL,
+                extension TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                added_at INTEGER NOT NULL,
+                thumbnail_path TEXT,
+                watched INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_movies_title ON movies(title COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_movies_added_at ON movies(added_at);
+            CREATE INDEX IF NOT EXISTS idx_movies_dir ON movies(directory_path);
+            ",
+        )?;
+        Ok(())
+    }
+
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lists all configured watched directories along with their movie counts.
+    pub fn list_directories(&self) -> Result<Vec<WatchedDirectory>, AppError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "
+            SELECT d.id, d.path, d.added_at, COUNT(m.id) AS movie_count
+            FROM watched_directories d
+            LEFT JOIN movies m ON m.directory_path = d.path
+            GROUP BY d.id
+            ORDER BY d.added_at DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WatchedDirectory {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                added_at: row.get(2)?,
+                movie_count: row.get(3)?,
+            })
+        })?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Adds a watched directory (or returns the existing one if already present).
+    pub fn add_directory(&self, path: &str) -> Result<WatchedDirectory, AppError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("directory path cannot be empty".into()));
+        }
+
+        let now = current_unix_timestamp();
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO watched_directories (path, added_at) VALUES (?1, ?2)",
+            params![trimmed, now],
+        )?;
+
+        let dir = conn.query_row(
+            "
+            SELECT d.id, d.path, d.added_at, COUNT(m.id) AS movie_count
+            FROM watched_directories d
+            LEFT JOIN movies m ON m.directory_path = d.path
+            WHERE d.path = ?1
+            GROUP BY d.id
+            ",
+            params![trimmed],
+            |row| {
+                Ok(WatchedDirectory {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    added_at: row.get(2)?,
+                    movie_count: row.get(3)?,
+                })
+            },
+        )?;
+        Ok(dir)
+    }
+
+    /// Removes a watched directory and all movies indexed from it.
+    pub fn remove_directory(&self, id: i64) -> Result<(), AppError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let path: Option<String> = tx
+            .query_row(
+                "SELECT path FROM watched_directories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(dir_path) = path {
+            tx.execute(
+                "DELETE FROM movies WHERE directory_path = ?1",
+                params![dir_path],
+            )?;
+            tx.execute("DELETE FROM watched_directories WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reconciles scanned media files for `dir_path` with the database.
+    /// Returns `(newly_added, removed_missing)`.
+    pub fn upsert_scanned_movies(
+        &self,
+        dir_path: &str,
+        found: &[ScannedMedia],
+    ) -> Result<(usize, usize), AppError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        let mut existing_paths: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT file_path FROM movies WHERE directory_path = ?1")?;
+            let rows = stmt.query_map(params![dir_path], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                existing_paths.insert(row?);
+            }
+        }
+
+        let found_paths: HashSet<&str> = found.iter().map(|m| m.file_path.as_str()).collect();
+        let mut removed = 0usize;
+        for old_path in &existing_paths {
+            if !found_paths.contains(old_path.as_str()) {
+                tx.execute("DELETE FROM movies WHERE file_path = ?1", params![old_path])?;
+                removed += 1;
+            }
+        }
+
+        let mut newly_added = 0usize;
+        {
+            let mut insert_stmt = tx.prepare(
+                "
+                INSERT INTO movies (
+                    title, year, file_name, file_path, directory_path,
+                    extension, file_size, added_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    file_size = excluded.file_size,
+                    directory_path = excluded.directory_path
+                ",
+            )?;
+
+            for item in found {
+                if !existing_paths.contains(&item.file_path) {
+                    newly_added += 1;
+                }
+                insert_stmt.execute(params![
+                    item.title,
+                    item.year,
+                    item.file_name,
+                    item.file_path,
+                    item.directory_path,
+                    item.extension,
+                    item.file_size,
+                    item.added_at,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok((newly_added, removed))
+    }
+
+    /// Queries movies matching the search, filter, and sort criteria.
+    pub fn query_movies(&self, query: &MovieQuery) -> Result<Vec<Movie>, AppError> {
+        let conn = self.lock_conn();
+        let mut sql = String::from(
+            "SELECT id, title, year, file_name, file_path, directory_path,
+                    extension, file_size, added_at, thumbnail_path, watched, notes
+             FROM movies
+             WHERE 1 = 1",
+        );
+
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(search) = query.search.as_deref().map(str::trim)
+            && !search.is_empty()
+        {
+            let pattern = format!("%{}%", escape_like(search));
+            sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\')");
+            bind_values.push(rusqlite::types::Value::Text(pattern.clone()));
+            bind_values.push(rusqlite::types::Value::Text(pattern));
+        }
+
+        if let Some(ext) = query.extension_filter.as_deref().map(str::trim)
+            && !ext.is_empty()
+            && !ext.eq_ignore_ascii_case("all")
+        {
+            sql.push_str(" AND LOWER(extension) = LOWER(?)");
+            bind_values.push(rusqlite::types::Value::Text(ext.to_string()));
+        }
+
+        if query.watched_only == Some(true) {
+            sql.push_str(" AND watched = 1");
+        }
+
+        let order_clause = match (query.sort_by, query.sort_dir) {
+            (SortField::Name, SortDirection::Asc) => " ORDER BY title COLLATE NOCASE ASC, id ASC",
+            (SortField::Name, SortDirection::Desc) => {
+                " ORDER BY title COLLATE NOCASE DESC, id DESC"
+            }
+            (SortField::AddedDate, SortDirection::Asc) => {
+                " ORDER BY added_at ASC, title COLLATE NOCASE ASC"
+            }
+            (SortField::AddedDate, SortDirection::Desc) => {
+                " ORDER BY added_at DESC, title COLLATE NOCASE ASC"
+            }
+        };
+        sql.push_str(order_clause);
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), map_movie_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Returns movies that do not yet have a cached thumbnail file.
+    pub fn list_movies_missing_thumbnails(&self) -> Result<Vec<(i64, String)>, AppError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_path FROM movies WHERE thumbnail_path IS NULL OR thumbnail_path = ''",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Stores the generated thumbnail path for a movie.
+    pub fn update_thumbnail_path(&self, movie_id: i64, thumb_path: &str) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE movies SET thumbnail_path = ?1 WHERE id = ?2",
+            params![thumb_path, movie_id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates the watched flag for a movie.
+    pub fn set_watched(&self, movie_id: i64, watched: bool) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE movies SET watched = ?1 WHERE id = ?2",
+            params![i32::from(watched), movie_id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates editable metadata (title, year, notes) for a movie.
+    pub fn update_movie_details(
+        &self,
+        movie_id: i64,
+        title: &str,
+        year: Option<i32>,
+        notes: &str,
+    ) -> Result<(), AppError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("movie title cannot be empty".into()));
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE movies SET title = ?1, year = ?2, notes = ?3 WHERE id = ?4",
+            params![trimmed, year, notes, movie_id],
+        )?;
+        Ok(())
+    }
+}
+
+fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
+    let watched_int: i32 = row.get(10)?;
+    Ok(Movie {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        year: row.get(2)?,
+        file_name: row.get(3)?,
+        file_path: row.get(4)?,
+        directory_path: row.get(5)?,
+        extension: row.get(6)?,
+        file_size: row.get(7)?,
+        added_at: row.get(8)?,
+        thumbnail_path: row.get(9)?,
+        watched: watched_int != 0,
+        notes: row.get(11)?,
+    })
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn current_unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_media(name: &str, added_at: i64) -> ScannedMedia {
+        ScannedMedia {
+            title: name.to_string(),
+            year: Some(2020),
+            file_name: format!("{name}.mp4"),
+            file_path: format!("C:/Movies/{name}.mp4"),
+            directory_path: "C:/Movies".to_string(),
+            extension: "mp4".to_string(),
+            file_size: 1_024_000,
+            added_at,
+        }
+    }
+
+    #[test]
+    fn directory_and_movie_crud_works() {
+        let db = Database::open_in_memory().unwrap();
+        let dir = db.add_directory("C:/Movies").unwrap();
+        assert_eq!(dir.path, "C:/Movies");
+
+        let (added, removed) = db
+            .upsert_scanned_movies(
+                "C:/Movies",
+                &[sample_media("Zebra", 100), sample_media("Alpha", 200)],
+            )
+            .unwrap();
+        assert_eq!((added, removed), (2, 0));
+
+        let by_name_asc = db
+            .query_movies(&MovieQuery {
+                sort_by: SortField::Name,
+                sort_dir: SortDirection::Asc,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_name_asc[0].title, "Alpha");
+        assert_eq!(by_name_asc[1].title, "Zebra");
+
+        let by_date_desc = db
+            .query_movies(&MovieQuery {
+                sort_by: SortField::AddedDate,
+                sort_dir: SortDirection::Desc,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_date_desc[0].title, "Alpha");
+
+        let filtered = db
+            .query_movies(&MovieQuery {
+                search: Some("zeb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Zebra");
+
+        let (added2, removed2) = db
+            .upsert_scanned_movies("C:/Movies", &[sample_media("Alpha", 200)])
+            .unwrap();
+        assert_eq!((added2, removed2), (0, 1));
+    }
+}
