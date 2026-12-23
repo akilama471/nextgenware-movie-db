@@ -108,3 +108,36 @@ pub fn load_app_icon() -> Option<eframe::egui::IconData> {
         height,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_file_sizes_accurately() {
+        assert_eq!(format_file_size(0), "0 B");
+        assert_eq!(format_file_size(-5), "0 B");
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2 KB");
+        assert_eq!(format_file_size(1_572_864), "1.5 MB");
+        assert_eq!(format_file_size(2_147_483_648), "2.0 GB");
+    }
+
+    #[test]
+    fn formats_unix_timestamps() {
+        assert_eq!(format_added_date(0), "");
+        assert_eq!(format_added_date(1_700_000_000), "Nov 14, 2023");
+    }
+
+    #[test]
+    fn converts_paths_to_file_uris() {
+        assert_eq!(
+            path_to_file_uri(r"C:\Users\Test\thumb.png"),
+            "file:///C:/Users/Test/thumb.png"
+        );
+        assert_eq!(
+            path_to_file_uri("/home/user/thumb.png"),
+            "file:///home/user/thumb.png"
+        );
+    }
+}
