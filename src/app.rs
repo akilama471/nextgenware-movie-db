@@ -4,8 +4,10 @@ use std::sync::{Arc, mpsc};
 use eframe::egui;
 
 use crate::db::Database;
-use crate::models::{Movie, MovieQuery, ScanSummary, SortDirection, SortField, WatchedDirectory};
-use crate::scanner::{LibraryWatcher, scan_all_directories, spawn_watcher_loop};
+use crate::models::{Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
+use crate::scanner::{
+    LibraryWatcher, ScanProgress, scan_all_directories_progressive, spawn_watcher_loop,
+};
 use crate::util::{
     format_added_date, format_file_size, open_movie_file, path_to_file_uri, reveal_in_explorer,
 };
@@ -54,8 +56,8 @@ pub struct MovieDbApp {
     db_path: PathBuf,
     watcher: LibraryWatcher,
 
-    scan_rx: mpsc::Receiver<Result<ScanSummary, String>>,
-    scan_tx: mpsc::Sender<Result<ScanSummary, String>>,
+    scan_rx: mpsc::Receiver<ScanProgress>,
+    scan_tx: mpsc::Sender<ScanProgress>,
 
     movies: Vec<Movie>,
     directories: Vec<WatchedDirectory>,
@@ -173,9 +175,10 @@ impl MovieDbApp {
         let thumbs = self.thumbnails_dir.clone();
         let tx = self.scan_tx.clone();
         std::thread::spawn(move || {
-            let res = scan_all_directories(&db, &thumbs).map_err(|e| e.to_string());
-            let _ = tx.send(res);
-            ctx.request_repaint();
+            scan_all_directories_progressive(&db, &thumbs, |event| {
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            });
         });
     }
 
@@ -213,12 +216,28 @@ impl MovieDbApp {
     }
 
     fn poll_background_scans(&mut self) {
-        while let Ok(result) = self.scan_rx.try_recv() {
-            self.is_scanning = false;
-            match result {
-                Ok(summary) => {
-                    self.reload_directories();
-                    self.reload_movies();
+        let mut should_reload_movies = false;
+        let mut should_reload_dirs = false;
+
+        while let Ok(progress) = self.scan_rx.try_recv() {
+            match progress {
+                ScanProgress::Indexed(summary) => {
+                    should_reload_dirs = true;
+                    should_reload_movies = true;
+                    self.status_message = format!(
+                        "Indexed {} movie(s) across {} folder(s). Generating thumbnails...",
+                        summary.total_found, summary.scanned_dirs
+                    );
+                }
+                ScanProgress::ThumbnailsUpdated { generated, total } => {
+                    should_reload_movies = true;
+                    self.status_message =
+                        format!("Generating thumbnails ({generated}/{total})...");
+                }
+                ScanProgress::Completed(summary) => {
+                    self.is_scanning = false;
+                    should_reload_dirs = true;
+                    should_reload_movies = true;
                     self.status_message = format!(
                         "Scanned {} folder(s): {} movie(s), {} added, {} removed",
                         summary.scanned_dirs,
@@ -227,10 +246,18 @@ impl MovieDbApp {
                         summary.removed_missing,
                     );
                 }
-                Err(err) => {
+                ScanProgress::Error(err) => {
+                    self.is_scanning = false;
                     self.status_message = format!("Scan failed: {err}");
                 }
             }
+        }
+
+        if should_reload_dirs {
+            self.reload_directories();
+        }
+        if should_reload_movies {
+            self.reload_movies();
         }
     }
 
@@ -512,15 +539,15 @@ impl MovieDbApp {
         if trigger_add_folder {
             self.add_folder_via_dialog(ctx);
         }
-        if let Some(path) = play_path {
-            if let Err(err) = open_movie_file(&path) {
-                self.status_message = err;
-            }
+        if let Some(path) = play_path
+            && let Err(err) = open_movie_file(&path)
+        {
+            self.status_message = err;
         }
-        if let Some(path) = reveal_path {
-            if let Err(err) = reveal_in_explorer(&path) {
-                self.status_message = err;
-            }
+        if let Some(path) = reveal_path
+            && let Err(err) = reveal_in_explorer(&path)
+        {
+            self.status_message = err;
         }
         if let Some((movie_id, watched)) = toggle_watched {
             match self.db.set_watched(movie_id, watched) {
@@ -751,15 +778,15 @@ impl MovieDbApp {
                 });
             });
 
-        if let Some(path) = play_path {
-            if let Err(err) = open_movie_file(&path) {
-                self.status_message = err;
-            }
+        if let Some(path) = play_path
+            && let Err(err) = open_movie_file(&path)
+        {
+            self.status_message = err;
         }
-        if let Some(path) = reveal_path {
-            if let Err(err) = reveal_in_explorer(&path) {
-                self.status_message = err;
-            }
+        if let Some(path) = reveal_path
+            && let Err(err) = reveal_in_explorer(&path)
+        {
+            self.status_message = err;
         }
 
         if save_clicked {
