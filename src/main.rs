@@ -1,12 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
 mod db;
 mod error;
 mod models;
 mod parser;
 mod scanner;
 mod thumbnail;
+mod ui;
 mod util;
 
 use eframe::egui;
@@ -30,6 +30,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "NextGenWare Movie DB",
         options,
-        Box::new(|cc| Ok(Box::new(app::MovieDbApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(ui::MovieDbApp::new(cc)?))),
     )
 }

@@ -1,0 +1,287 @@
+mod modals;
+mod movie_card;
+mod status_bar;
+mod top_bar;
+
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+use eframe::egui;
+
+use crate::db::Database;
+use crate::error::AppError;
+use crate::models::{Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
+use crate::scanner::{
+    LibraryWatcher, ScanProgress, scan_all_directories_progressive, spawn_watcher_loop,
+};
+use modals::DetailDraft;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtensionFilter {
+    All,
+    Mp4,
+    Avi,
+    Mkv,
+}
+
+impl ExtensionFilter {
+    pub(super) const ALL: [Self; 4] = [Self::All, Self::Mp4, Self::Avi, Self::Mkv];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Mp4 => "MP4",
+            Self::Avi => "AVI",
+            Self::Mkv => "MKV",
+        }
+    }
+
+    fn as_query_str(self) -> Option<String> {
+        match self {
+            Self::All => None,
+            Self::Mp4 => Some("mp4".to_string()),
+            Self::Avi => Some("avi".to_string()),
+            Self::Mkv => Some("mkv".to_string()),
+        }
+    }
+}
+
+/// Main eframe application state for NextGenWare Movie DB.
+pub struct MovieDbApp {
+    pub(super) db: Arc<Database>,
+    pub(super) thumbnails_dir: PathBuf,
+    pub(super) db_path: PathBuf,
+    watcher: LibraryWatcher,
+
+    scan_rx: mpsc::Receiver<ScanProgress>,
+    scan_tx: mpsc::Sender<ScanProgress>,
+
+    pub(super) movies: Vec<Movie>,
+    pub(super) directories: Vec<WatchedDirectory>,
+
+    pub(super) search: String,
+    pub(super) sort_by: SortField,
+    pub(super) sort_dir: SortDirection,
+    pub(super) extension_filter: ExtensionFilter,
+    pub(super) watched_only: bool,
+
+    pub(super) is_scanning: bool,
+    pub(super) status_message: String,
+    pub(super) show_folders_modal: bool,
+    pub(in crate::ui) detail_draft: Option<DetailDraft>,
+}
+
+impl MovieDbApp {
+    /// Initializes the database, filesystem watcher, and startup scan.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, AppError> {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        apply_dark_theme(&cc.egui_ctx);
+
+        let app_data_dir = dirs::data_local_dir()
+            .or_else(dirs::data_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("nextgenware-movie-db");
+        let db_path = app_data_dir.join("movies.db");
+        let thumbnails_dir = app_data_dir.join("thumbnails");
+
+        let db = Arc::new(Database::open(&db_path)?);
+
+        let (watch_tx, watch_rx) = mpsc::sync_channel(16);
+        let (scan_tx, scan_rx) = mpsc::channel();
+
+        let watcher = LibraryWatcher::new(watch_tx)?;
+        let initial_dirs: Vec<String> = db
+            .list_directories()?
+            .into_iter()
+            .map(|d| d.path)
+            .collect();
+        watcher.sync_watches(&initial_dirs);
+
+        spawn_watcher_loop(
+            Arc::clone(&db),
+            thumbnails_dir.clone(),
+            watch_rx,
+            scan_tx.clone(),
+            cc.egui_ctx.clone(),
+        );
+
+        let mut app = Self {
+            db,
+            thumbnails_dir,
+            db_path,
+            watcher,
+            scan_rx,
+            scan_tx,
+            movies: Vec::new(),
+            directories: Vec::new(),
+            search: String::new(),
+            sort_by: SortField::Name,
+            sort_dir: SortDirection::Asc,
+            extension_filter: ExtensionFilter::All,
+            watched_only: false,
+            is_scanning: false,
+            status_message: "Ready".to_string(),
+            show_folders_modal: false,
+            detail_draft: None,
+        };
+
+        app.reload_directories();
+        app.reload_movies();
+        app.trigger_background_scan(cc.egui_ctx.clone(), "Running startup scan...");
+        Ok(app)
+    }
+
+    pub(super) fn reload_movies(&mut self) {
+        let query = MovieQuery {
+            search: if self.search.trim().is_empty() {
+                None
+            } else {
+                Some(self.search.clone())
+            },
+            sort_by: self.sort_by,
+            sort_dir: self.sort_dir,
+            extension_filter: self.extension_filter.as_query_str(),
+            watched_only: Some(self.watched_only),
+        };
+        match self.db.query_movies(&query) {
+            Ok(movies) => self.movies = movies,
+            Err(err) => self.status_message = format!("Error loading movies: {err}"),
+        }
+    }
+
+    pub(super) fn reload_directories(&mut self) {
+        match self.db.list_directories() {
+            Ok(dirs) => {
+                let paths: Vec<String> = dirs.iter().map(|d| d.path.clone()).collect();
+                self.watcher.sync_watches(&paths);
+                self.directories = dirs;
+            }
+            Err(err) => self.status_message = format!("Error loading folders: {err}"),
+        }
+    }
+
+    pub(super) fn trigger_background_scan(&mut self, ctx: egui::Context, message: &str) {
+        if self.is_scanning {
+            return;
+        }
+        self.is_scanning = true;
+        self.status_message = message.to_string();
+
+        let db = Arc::clone(&self.db);
+        let thumbs = self.thumbnails_dir.clone();
+        let tx = self.scan_tx.clone();
+        std::thread::spawn(move || {
+            scan_all_directories_progressive(&db, &thumbs, |event| {
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            });
+        });
+    }
+
+    pub(super) fn add_folder_via_dialog(&mut self, ctx: &egui::Context) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Select Movie Folder to Watch")
+            .pick_folder()
+        else {
+            return;
+        };
+
+        let path_str = folder.to_string_lossy().into_owned();
+        match self.db.add_directory(&path_str) {
+            Ok(_) => {
+                self.reload_directories();
+                self.trigger_background_scan(ctx.clone(), &format!("Scanning {path_str}..."));
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to add folder: {err}");
+            }
+        }
+    }
+
+    pub(super) fn remove_folder(&mut self, id: i64) {
+        match self.db.remove_directory(id) {
+            Ok(()) => {
+                self.reload_directories();
+                self.reload_movies();
+                self.status_message = "Removed watched folder.".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to remove folder: {err}");
+            }
+        }
+    }
+
+    fn poll_background_scans(&mut self) {
+        let mut should_reload_movies = false;
+        let mut should_reload_dirs = false;
+
+        while let Ok(progress) = self.scan_rx.try_recv() {
+            match progress {
+                ScanProgress::Indexed(summary) => {
+                    should_reload_dirs = true;
+                    should_reload_movies = true;
+                    self.status_message = format!(
+                        "Indexed {} movie(s) across {} folder(s). Generating thumbnails...",
+                        summary.total_found, summary.scanned_dirs
+                    );
+                }
+                ScanProgress::ThumbnailsUpdated { generated, total } => {
+                    should_reload_movies = true;
+                    self.status_message =
+                        format!("Generating thumbnails ({generated}/{total})...");
+                }
+                ScanProgress::Completed(summary) => {
+                    self.is_scanning = false;
+                    should_reload_dirs = true;
+                    should_reload_movies = true;
+                    self.status_message = format!(
+                        "Scanned {} folder(s): {} movie(s), {} added, {} removed",
+                        summary.scanned_dirs,
+                        summary.total_found,
+                        summary.newly_added,
+                        summary.removed_missing,
+                    );
+                }
+                ScanProgress::Error(err) => {
+                    self.is_scanning = false;
+                    self.status_message = format!("Scan failed: {err}");
+                }
+            }
+        }
+
+        if should_reload_dirs {
+            self.reload_directories();
+        }
+        if should_reload_movies {
+            self.reload_movies();
+        }
+    }
+}
+
+impl eframe::App for MovieDbApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_scans();
+        self.render_top_bar(ctx);
+        self.render_status_bar(ctx);
+        self.render_main_content(ctx);
+        self.render_folders_modal(ctx);
+        self.render_detail_modal(ctx);
+    }
+}
+
+pub(super) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
+            .fill(egui::Color32::from_rgb(79, 70, 229)),
+    )
+}
+
+fn apply_dark_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = egui::Color32::from_rgb(20, 24, 34);
+    visuals.panel_fill = egui::Color32::from_rgb(13, 16, 23);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(79, 70, 229);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 36, 51);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(43, 52, 74);
+    ctx.set_visuals(visuals);
+}
