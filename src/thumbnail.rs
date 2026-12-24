@@ -22,9 +22,26 @@ pub fn generate_thumbnail(
 
     #[cfg(windows)]
     {
+        use std::fs::File;
+        use std::io::BufWriter;
+        use image::ImageEncoder;
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
         match extract_windows_thumbnail(video_path, 360, 204) {
             Some(img) => {
-                img.save(&output_path)?;
+                let file = File::create(&output_path)?;
+                let writer = BufWriter::new(file);
+                let encoder = PngEncoder::new_with_quality(
+                    writer,
+                    CompressionType::Fast,
+                    FilterType::Sub,
+                );
+                encoder.write_image(
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    image::ExtendedColorType::Rgba8,
+                )?;
                 Ok(Some(output_path))
             }
             None => Ok(None),
