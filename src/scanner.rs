@@ -95,6 +95,7 @@ pub enum ScanProgress {
     /// Phase 2 progress: a batch of missing thumbnails was generated.
     ThumbnailsUpdated { generated: usize, total: usize },
     /// Phase 2 complete: scanning and thumbnail generation finished.
+    SingleThumbnailReady { title: String },
     Completed(ScanSummary),
     /// An error occurred during scanning.
     Error(String),
@@ -284,6 +285,147 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Metadata extracted from a single selected movie file.
+#[derive(Debug, Clone)]
+pub struct ExtractedMovieMetadata {
+    pub title: String,
+    pub year: Option<i32>,
+    pub country: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub directory_path: String,
+    pub extension: String,
+    pub file_size: i64,
+    pub added_at: i64,
+}
+
+/// Extracts filename, filesystem, and best-effort container metadata from a single movie file.
+pub fn extract_movie_metadata(path: &Path) -> Result<ExtractedMovieMetadata, AppError> {
+    if !path.is_file() {
+        return Err(AppError::InvalidInput(
+            "selected path is not a valid file".to_string(),
+        ));
+    }
+    if !is_supported_media(path) {
+        return Err(AppError::InvalidInput(
+            "unsupported file format (expected .mp4, .avi, or .mkv)".to_string(),
+        ));
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AppError::InvalidInput("invalid filename".to_string()))?
+        .to_string();
+
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let directory_path = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let meta = std::fs::metadata(path)?;
+    let file_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    let added_at = meta
+        .created()
+        .or_else(|_| meta.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(now_unix);
+
+    let (mut title, mut year) = parse_movie_filename(&file_name);
+
+    // Best-effort embedded tag check via ffprobe if available on PATH.
+    if year.is_none()
+        && let Some((tag_title, tag_year)) = probe_embedded_tags(path)
+    {
+        if title.trim().is_empty()
+            && let Some(t) = tag_title
+        {
+            title = t;
+        }
+        year = tag_year;
+    }
+
+    Ok(ExtractedMovieMetadata {
+        title,
+        year,
+        country: String::new(),
+        file_name,
+        file_path: path.to_string_lossy().into_owned(),
+        directory_path,
+        extension,
+        file_size,
+        added_at,
+    })
+}
+
+/// Generates a thumbnail for a single newly added movie on a background thread.
+pub fn spawn_single_thumbnail_job(
+    db: Arc<Database>,
+    movie_id: i64,
+    title: String,
+    file_path: PathBuf,
+    thumbnails_dir: PathBuf,
+    tx: mpsc::Sender<ScanProgress>,
+    repaint_ctx: eframe::egui::Context,
+) {
+    std::thread::spawn(move || {
+        if let Ok(Some(thumb)) = generate_thumbnail(&file_path, &thumbnails_dir)
+            && db
+                .update_thumbnail_path(movie_id, &thumb.to_string_lossy())
+                .is_ok()
+        {
+            let _ = tx.send(ScanProgress::SingleThumbnailReady { title });
+            repaint_ctx.request_repaint();
+        }
+    });
+}
+
+fn probe_embedded_tags(path: &Path) -> Option<(Option<String>, Option<i32>)> {
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-show_entries",
+            "format_tags=title,date,year",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut tag_title = None;
+    let mut tag_year = None;
+    for line in text.lines() {
+        if let Some(val) = line.strip_prefix("TAG:title=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                tag_title = Some(trimmed.to_string());
+            }
+        } else if let Some(val) = line
+            .strip_prefix("TAG:date=")
+            .or_else(|| line.strip_prefix("TAG:year="))
+            && let Some(year_str) = val.trim().get(..4)
+            && let Ok(y) = year_str.parse::<i32>()
+            && (1888..=2099).contains(&y)
+        {
+            tag_year = Some(y);
+        }
+    }
+    Some((tag_title, tag_year))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +459,33 @@ mod tests {
         assert_eq!(scanned.len(), 2);
         assert!(scanned.iter().any(|m| m.title == "Inception" && m.year == Some(2010)));
         assert!(scanned.iter().any(|m| m.title == "Matrix" && m.year == Some(1999)));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn extracts_metadata_and_autofills_title_from_filename() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "moviedb_extract_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let movie_file = temp_root.join("Interstellar.2014.1080p.mkv");
+        std::fs::write(&movie_file, b"video-bytes").unwrap();
+
+        let meta = extract_movie_metadata(&movie_file).unwrap();
+        assert_eq!(meta.title, "Interstellar");
+        assert_eq!(meta.year, Some(2014));
+        assert_eq!(meta.extension, "mkv");
+        assert_eq!(meta.file_size, 11);
+        assert!(meta.country.is_empty());
+
+        let invalid_file = temp_root.join("notes.txt");
+        std::fs::write(&invalid_file, b"text").unwrap();
+        assert!(extract_movie_metadata(&invalid_file).is_err());
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
