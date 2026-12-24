@@ -30,11 +30,9 @@ pub(in crate::ui) struct ConfigWindowState {
     pub active_tab: ConfigTab,
 
     pub new_collection_name: String,
-    pub new_collection_desc: String,
 
     pub editing_collection_id: Option<i64>,
     pub edit_collection_name: String,
-    pub edit_collection_desc: String,
     pub confirm_delete_id: Option<i64>,
 
     pub tmdb_api_key_input: String,
@@ -46,9 +44,9 @@ pub(in crate::ui) struct ConfigWindowState {
 
 enum CollectionAction {
     None,
-    Create { name: String, desc: String },
+    Create { name: String },
     StartEdit(Collection),
-    SaveEdit { id: i64, name: String, desc: String },
+    SaveEdit { id: i64, name: String },
     CancelEdit,
     RequestDelete(i64),
     ConfirmDelete(i64),
@@ -244,11 +242,10 @@ impl MovieDbApp {
     fn handle_collection_action(&mut self, action: CollectionAction) {
         match action {
             CollectionAction::None => {}
-            CollectionAction::Create { name, desc } => {
-                match self.db.create_collection(&name, &desc) {
+            CollectionAction::Create { name } => {
+                match self.db.create_collection(&name) {
                     Ok(created) => {
                         self.config_window.new_collection_name.clear();
-                        self.config_window.new_collection_desc.clear();
                         self.config_window.feedback = Some((
                             true,
                             format!("Created collection \"{}\".", created.name),
@@ -264,12 +261,11 @@ impl MovieDbApp {
             CollectionAction::StartEdit(col) => {
                 self.config_window.editing_collection_id = Some(col.id);
                 self.config_window.edit_collection_name = col.name;
-                self.config_window.edit_collection_desc = col.description;
                 self.config_window.confirm_delete_id = None;
                 self.config_window.feedback = None;
             }
-            CollectionAction::SaveEdit { id, name, desc } => {
-                match self.db.update_collection(id, &name, &desc) {
+            CollectionAction::SaveEdit { id, name } => {
+                match self.db.update_collection(id, &name) {
                     Ok(()) => {
                         self.config_window.editing_collection_id = None;
                         self.config_window.feedback =
@@ -355,34 +351,19 @@ fn render_collections_tab(
     ui.label(egui::RichText::new("Add Collection").strong());
     ui.add_space(4.0);
 
-    egui::Grid::new("create_collection_grid")
-        .num_columns(2)
-        .spacing([10.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Name:");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.new_collection_name)
-                    .hint_text("e.g. Sci-Fi Favorites")
-                    .desired_width(360.0),
-            );
-            ui.end_row();
-
-            ui.label("Description:");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.new_collection_desc)
-                    .hint_text("Optional description")
-                    .desired_width(360.0),
-            );
-            ui.end_row();
-        });
-
-    ui.add_space(6.0);
-    if primary_button(ui, "Create Collection").clicked() {
-        action = CollectionAction::Create {
-            name: state.new_collection_name.clone(),
-            desc: state.new_collection_desc.clone(),
-        };
-    }
+    ui.horizontal(|ui| {
+        ui.label("Name:");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.new_collection_name)
+                .hint_text("e.g. Sci-Fi Favorites")
+                .desired_width(320.0),
+        );
+        if primary_button(ui, "Create").clicked() {
+            action = CollectionAction::Create {
+                name: state.new_collection_name.clone(),
+            };
+        }
+    });
 
     ui.add_space(12.0);
     ui.separator();
@@ -418,31 +399,16 @@ fn render_collections_tab(
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         if is_editing {
-                            egui::Grid::new(("edit_col_grid", col.id))
-                                .num_columns(2)
-                                .spacing([8.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label("Name:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut state.edit_collection_name)
-                                            .desired_width(340.0),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Description:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut state.edit_collection_desc)
-                                            .desired_width(340.0),
-                                    );
-                                    ui.end_row();
-                                });
-                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
+                                ui.label("Name:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.edit_collection_name)
+                                        .desired_width(280.0),
+                                );
                                 if primary_button(ui, "Save").clicked() {
                                     action = CollectionAction::SaveEdit {
                                         id: col.id,
                                         name: state.edit_collection_name.clone(),
-                                        desc: state.edit_collection_desc.clone(),
                                     };
                                 }
                                 if ui.button("Cancel").clicked() {
@@ -451,16 +417,7 @@ fn render_collections_tab(
                             });
                         } else {
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(egui::RichText::new(&col.name).strong());
-                                    if !col.description.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(&col.description)
-                                                .small()
-                                                .color(egui::Color32::from_rgb(156, 163, 175)),
-                                        );
-                                    }
-                                });
+                                ui.label(egui::RichText::new(&col.name).strong());
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
