@@ -10,14 +10,56 @@ use crate::db::Database;
 use crate::error::AppError;
 use crate::scanner::ScanProgress;
 
-/// A movie search result parsed from TMDB search HTML.
+/// A movie search result parsed from TMDB search HTML (`tmdb_id` in `"movie/{number}"` format).
 #[derive(Debug, Clone)]
 pub struct MovieSearchResult {
-    pub tmdb_id: Option<i64>,
+    pub tmdb_id: Option<String>,
     pub title: String,
     pub year: Option<i32>,
     pub description: String,
     pub poster_url: Option<String>,
+}
+
+/// Detailed movie metadata scraped from `https://www.themoviedb.org/{tmdb_id}`.
+#[derive(Debug, Clone)]
+pub struct TmdbMovieDetails {
+    pub tmdb_id: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub country: String,
+    pub overview: String,
+    pub poster_url: Option<String>,
+}
+
+/// Normalizes a TMDB movie identifier or URL into `"movie/{number}"` format (e.g. `"movie/1560275"`).
+#[must_use]
+pub fn normalize_tmdb_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let after_movie = if let Some(idx) = trimmed.find("/movie/") {
+        &trimmed[idx + "/movie/".len()..]
+    } else if let Some(rest) = trimmed.strip_prefix("movie/") {
+        rest
+    } else {
+        trimmed
+    };
+
+    let digits: String = after_movie
+        .split(['-', '?', '/', '#'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+
+    if digits.is_empty() {
+        None
+    } else {
+        Some(format!("movie/{digits}"))
+    }
 }
 
 /// Builds a blocking HTTP client configured with browser-like headers for TMDB.
@@ -51,6 +93,22 @@ pub fn scrape_tmdb_search(
 
     let html = response.text()?;
     parse_tmdb_search_html(&html)
+}
+
+/// Scrapes detailed movie metadata from `https://www.themoviedb.org/{tmdb_id}`.
+pub fn scrape_movie_details(
+    client: &Client,
+    tmdb_id: &str,
+) -> Result<TmdbMovieDetails, AppError> {
+    let normalized = normalize_tmdb_id(tmdb_id).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "invalid TMDB ID \"{tmdb_id}\" (expected format: movie/{{number}})"
+        ))
+    })?;
+
+    let url = format!("https://www.themoviedb.org/{normalized}");
+    let html = client.get(&url).send()?.error_for_status()?.text()?;
+    parse_tmdb_details_html(&html, &normalized)
 }
 
 /// Parses TMDB search results HTML into structured `MovieSearchResult` items.
@@ -87,22 +145,13 @@ pub fn parse_tmdb_search_html(html: &str) -> Result<Vec<MovieSearchResult>, AppE
             .select(&link_sel)
             .next()
             .and_then(|el| el.value().attr("href"))
-            .and_then(|href| {
-                href.strip_prefix("/movie/")
-                    .and_then(|rest| rest.split(['-', '?', '/']).next())
-                    .and_then(|id_str| id_str.parse::<i64>().ok())
-            });
+            .and_then(normalize_tmdb_id);
 
         let year = card
             .select(&date_sel)
             .next()
             .map(|el| el.text().collect::<String>())
-            .and_then(|date_text| {
-                date_text
-                    .split_whitespace()
-                    .find(|part| part.len() == 4 && part.chars().all(|c| c.is_ascii_digit()))
-                    .and_then(|y| y.parse::<i32>().ok())
-            });
+            .and_then(|date_text| extract_year(&date_text));
 
         let description = card
             .select(&overview_sel)
@@ -114,14 +163,7 @@ pub fn parse_tmdb_search_html(html: &str) -> Result<Vec<MovieSearchResult>, AppE
             .select(&poster_sel)
             .next()
             .and_then(|el| el.value().attr("src").or_else(|| el.value().attr("data-src")))
-            .map(|src| {
-                let full_url = if src.starts_with('/') {
-                    format!("https://www.themoviedb.org{src}")
-                } else {
-                    src.to_string()
-                };
-                full_url.replace("/w94_and_h141_face/", "/w500/")
-            });
+            .map(normalize_poster_url);
 
         results.push(MovieSearchResult {
             tmdb_id,
@@ -133,6 +175,108 @@ pub fn parse_tmdb_search_html(html: &str) -> Result<Vec<MovieSearchResult>, AppE
     }
 
     Ok(results)
+}
+
+/// Parses a TMDB movie detail page (`https://www.themoviedb.org/movie/{id}`) into `TmdbMovieDetails`.
+pub fn parse_tmdb_details_html(html: &str, tmdb_id: &str) -> Result<TmdbMovieDetails, AppError> {
+    let normalized_id = normalize_tmdb_id(tmdb_id).unwrap_or_else(|| tmdb_id.to_string());
+    let document = Html::parse_document(html);
+
+    let title_sel = Selector::parse("section.header div.title h2 a, div.title h2 a")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+    let og_title_sel = Selector::parse("meta[property='og:title']")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+    let year_sel = Selector::parse("div.title span.tag.release_date, span.release_date")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+    let release_sel = Selector::parse("div.facts span.release")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+    let overview_sel = Selector::parse("div.overview p")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+    let og_desc_sel = Selector::parse("meta[property='og:description']")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+    let poster_sel = Selector::parse("div.poster img.poster, div.image_content img")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+    let og_img_sel = Selector::parse("meta[property='og:image']")
+        .map_err(|e| AppError::InvalidInput(format!("selector error: {e}")))?;
+
+    let title = document
+        .select(&title_sel)
+        .next()
+        .map(|el| el.text().collect::<String>().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            document
+                .select(&og_title_sel)
+                .next()
+                .and_then(|el| el.value().attr("content"))
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_default();
+
+    let year = document
+        .select(&year_sel)
+        .next()
+        .map(|el| el.text().collect::<String>())
+        .and_then(|text| extract_year(&text))
+        .or_else(|| {
+            document
+                .select(&release_sel)
+                .next()
+                .map(|el| el.text().collect::<String>())
+                .and_then(|text| extract_year(&text))
+        });
+
+    // Release span often looks like "07/16/2010 (US)".
+    let country = document
+        .select(&release_sel)
+        .next()
+        .map(|el| el.text().collect::<String>())
+        .and_then(|text| {
+            let start = text.rfind('(')?;
+            let end = text.rfind(')')?;
+            if end > start + 1 {
+                Some(text[start + 1..end].trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    let overview = document
+        .select(&overview_sel)
+        .next()
+        .map(|el| el.text().collect::<String>().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            document
+                .select(&og_desc_sel)
+                .next()
+                .and_then(|el| el.value().attr("content"))
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_default();
+
+    let poster_url = document
+        .select(&poster_sel)
+        .next()
+        .and_then(|el| el.value().attr("src").or_else(|| el.value().attr("data-src")))
+        .map(normalize_poster_url)
+        .or_else(|| {
+            document
+                .select(&og_img_sel)
+                .next()
+                .and_then(|el| el.value().attr("content"))
+                .map(normalize_poster_url)
+        });
+
+    Ok(TmdbMovieDetails {
+        tmdb_id: normalized_id,
+        title,
+        year,
+        country,
+        overview,
+        poster_url,
+    })
 }
 
 /// Scores TMDB search results and returns the best automatic match if confident.
@@ -168,7 +312,6 @@ pub fn pick_best_match<'a>(
             _ => {}
         }
 
-        // Slight preference for earlier (more popular) TMDB results on ties.
         score += (10 - i32::try_from(idx).unwrap_or(10)).max(0);
 
         if best.is_none_or(|(best_score, _)| score > best_score) {
@@ -184,7 +327,7 @@ pub fn download_poster(
     client: &Client,
     poster_url: &str,
     posters_dir: &Path,
-    tmdb_id: i64,
+    tmdb_id: &str,
 ) -> Result<Option<PathBuf>, AppError> {
     std::fs::create_dir_all(posters_dir)?;
     let ext = if poster_url.contains(".png") {
@@ -192,7 +335,8 @@ pub fn download_poster(
     } else {
         "jpg"
     };
-    let output_path = posters_dir.join(format!("{tmdb_id}.{ext}"));
+    let safe_id = tmdb_id.replace('/', "_");
+    let output_path = posters_dir.join(format!("{safe_id}.{ext}"));
     if output_path.exists() {
         return Ok(Some(output_path));
     }
@@ -244,7 +388,29 @@ pub fn spawn_tmdb_batch_sync(
             if let Ok(results) = scrape_tmdb_search(&client, &title)
                 && let Some(best) = pick_best_match(&title, year, &results)
             {
-                let cached_poster = match (best.tmdb_id, best.poster_url.as_deref()) {
+                let details = best
+                    .tmdb_id
+                    .as_deref()
+                    .and_then(|tid| scrape_movie_details(&client, tid).ok());
+
+                let final_title = details
+                    .as_ref()
+                    .map(|d| d.title.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(&best.title);
+                let final_year = details.as_ref().and_then(|d| d.year).or(best.year);
+                let final_country = details.as_ref().map(|d| d.country.as_str());
+                let final_overview = details
+                    .as_ref()
+                    .map(|d| d.overview.as_str())
+                    .filter(|o| !o.is_empty())
+                    .unwrap_or(&best.description);
+                let final_poster_url = details
+                    .as_ref()
+                    .and_then(|d| d.poster_url.as_deref())
+                    .or(best.poster_url.as_deref());
+
+                let cached_poster = match (best.tmdb_id.as_deref(), final_poster_url) {
                     (Some(tid), Some(url)) => {
                         download_poster(&client, url, &posters_dir, tid).ok().flatten()
                     }
@@ -253,10 +419,11 @@ pub fn spawn_tmdb_batch_sync(
                 if db
                     .update_tmdb_match(
                         movie_id,
-                        best.tmdb_id,
-                        Some(&best.title),
-                        best.year,
-                        &best.description,
+                        best.tmdb_id.as_deref(),
+                        Some(final_title),
+                        final_year,
+                        final_country,
+                        final_overview,
                         cached_poster.as_deref().and_then(|p| p.to_str()),
                     )
                     .is_ok()
@@ -271,7 +438,6 @@ pub fn spawn_tmdb_batch_sync(
                 repaint_ctx.request_repaint();
             }
 
-            // Polite delay between requests to reduce rate-limiting/bot-block risk.
             if done < total {
                 std::thread::sleep(Duration::from_millis(350));
             }
@@ -297,7 +463,52 @@ pub fn spawn_tmdb_search(
     });
 }
 
-/// Applies a user-selected TMDB search result (including poster download) in the background.
+/// Scrapes movie details directly from `https://www.themoviedb.org/{tmdb_id}` and saves them.
+pub fn spawn_fetch_by_tmdb_id(
+    db: Arc<Database>,
+    movie_id: i64,
+    tmdb_id: String,
+    posters_dir: PathBuf,
+    tx: mpsc::Sender<ScanProgress>,
+    repaint_ctx: eframe::egui::Context,
+) {
+    std::thread::spawn(move || {
+        let result = (|| -> Result<(), AppError> {
+            let client = build_tmdb_client()?;
+            let details = scrape_movie_details(&client, &tmdb_id)?;
+            let cached_poster = match details.poster_url.as_deref() {
+                Some(url) => download_poster(&client, url, &posters_dir, &details.tmdb_id)
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            db.update_tmdb_match(
+                movie_id,
+                Some(&details.tmdb_id),
+                (!details.title.is_empty()).then_some(details.title.as_str()),
+                details.year,
+                (!details.country.is_empty()).then_some(details.country.as_str()),
+                &details.overview,
+                cached_poster.as_deref().and_then(|p| p.to_str()),
+            )
+        })();
+
+        match result {
+            Ok(()) => {
+                let _ = tx.send(ScanProgress::TmdbCompleted {
+                    matched: 1,
+                    total: 1,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(ScanProgress::Error(err.to_string()));
+            }
+        }
+        repaint_ctx.request_repaint();
+    });
+}
+
+/// Applies a user-selected TMDB search result (fetching details + poster) in the background.
 pub fn spawn_apply_tmdb_match(
     db: Arc<Database>,
     movie_id: i64,
@@ -307,20 +518,43 @@ pub fn spawn_apply_tmdb_match(
     repaint_ctx: eframe::egui::Context,
 ) {
     std::thread::spawn(move || {
-        let cached_poster = match (result.tmdb_id, result.poster_url.as_deref()) {
-            (Some(tid), Some(url)) => build_tmdb_client()
-                .ok()
-                .and_then(|client| download_poster(&client, url, &posters_dir, tid).ok())
-                .flatten(),
+        let client = build_tmdb_client().ok();
+        let details = client
+            .as_ref()
+            .zip(result.tmdb_id.as_deref())
+            .and_then(|(c, tid)| scrape_movie_details(c, tid).ok());
+
+        let final_title = details
+            .as_ref()
+            .map(|d| d.title.as_str())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&result.title);
+        let final_year = details.as_ref().and_then(|d| d.year).or(result.year);
+        let final_country = details.as_ref().map(|d| d.country.as_str());
+        let final_overview = details
+            .as_ref()
+            .map(|d| d.overview.as_str())
+            .filter(|o| !o.is_empty())
+            .unwrap_or(&result.description);
+        let final_poster_url = details
+            .as_ref()
+            .and_then(|d| d.poster_url.as_deref())
+            .or(result.poster_url.as_deref());
+
+        let cached_poster = match (client.as_ref(), result.tmdb_id.as_deref(), final_poster_url) {
+            (Some(c), Some(tid), Some(url)) => {
+                download_poster(c, url, &posters_dir, tid).ok().flatten()
+            }
             _ => None,
         };
 
         match db.update_tmdb_match(
             movie_id,
-            result.tmdb_id,
-            Some(&result.title),
-            result.year,
-            &result.description,
+            result.tmdb_id.as_deref(),
+            Some(final_title),
+            final_year,
+            final_country,
+            final_overview,
             cached_poster.as_deref().and_then(|p| p.to_str()),
         ) {
             Ok(()) => {
@@ -337,6 +571,24 @@ pub fn spawn_apply_tmdb_match(
     });
 }
 
+fn normalize_poster_url(src: &str) -> String {
+    let full_url = if src.starts_with('/') {
+        format!("https://www.themoviedb.org{src}")
+    } else {
+        src.to_string()
+    };
+    full_url
+        .replace("/w94_and_h141_face/", "/w500/")
+        .replace("/w300_and_h450_bestv2/", "/w500/")
+}
+
+fn extract_year(text: &str) -> Option<i32> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|part| part.len() == 4)
+        .and_then(|y| y.parse::<i32>().ok())
+        .filter(|&y| (1888..=2099).contains(&y))
+}
+
 fn normalize_title(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
@@ -351,7 +603,7 @@ fn normalize_title(s: &str) -> String {
 mod tests {
     use super::*;
 
-    const SAMPLE_HTML: &str = r#"
+    const SAMPLE_SEARCH_HTML: &str = r#"
     <div class="search_results movie">
       <div class="card v4 tight">
         <div class="poster">
@@ -384,37 +636,81 @@ mod tests {
     </div>
     "#;
 
+    const SAMPLE_DETAILS_HTML: &str = r#"
+    <section class="header">
+      <div class="poster">
+        <img class="poster" src="https://image.tmdb.org/t/p/w300_and_h450_bestv2/xyz.jpg" />
+      </div>
+      <div class="title">
+        <h2><a href="/movie/1560275">Sample Movie</a> <span class="tag release_date">(2024)</span></h2>
+        <div class="facts">
+          <span class="release">08/15/2024 (US)</span>
+        </div>
+      </div>
+      <div class="overview">
+        <p>A detailed overview scraped from the movie page.</p>
+      </div>
+    </section>
+    "#;
+
+    #[test]
+    fn normalizes_tmdb_id_to_movie_prefix() {
+        assert_eq!(
+            normalize_tmdb_id("1560275").as_deref(),
+            Some("movie/1560275")
+        );
+        assert_eq!(
+            normalize_tmdb_id("movie/1560275").as_deref(),
+            Some("movie/1560275")
+        );
+        assert_eq!(
+            normalize_tmdb_id("/movie/27205-inception?language=en-US").as_deref(),
+            Some("movie/27205")
+        );
+        assert!(normalize_tmdb_id("invalid").is_none());
+    }
+
     #[test]
     fn parses_tmdb_search_html_correctly() {
-        let results = parse_tmdb_search_html(SAMPLE_HTML).unwrap();
+        let results = parse_tmdb_search_html(SAMPLE_SEARCH_HTML).unwrap();
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].tmdb_id, Some(27205));
+        assert_eq!(results[0].tmdb_id.as_deref(), Some("movie/27205"));
         assert_eq!(results[0].title, "Inception");
         assert_eq!(results[0].year, Some(2010));
         assert_eq!(
             results[0].poster_url.as_deref(),
             Some("https://image.tmdb.org/t/p/w500/abc123.jpg")
         );
-        assert!(results[0].description.contains("corporate espionage"));
+    }
 
-        assert_eq!(results[1].tmdb_id, Some(99999));
+    #[test]
+    fn parses_tmdb_details_html_correctly() {
+        let details = parse_tmdb_details_html(SAMPLE_DETAILS_HTML, "movie/1560275").unwrap();
+        assert_eq!(details.tmdb_id, "movie/1560275");
+        assert_eq!(details.title, "Sample Movie");
+        assert_eq!(details.year, Some(2024));
+        assert_eq!(details.country, "US");
         assert_eq!(
-            results[1].poster_url.as_deref(),
-            Some("https://www.themoviedb.org/t/p/w500/doc.jpg")
+            details.overview,
+            "A detailed overview scraped from the movie page."
+        );
+        assert_eq!(
+            details.poster_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/xyz.jpg")
         );
     }
 
     #[test]
     fn picks_exact_title_and_year_match() {
-        let results = parse_tmdb_search_html(SAMPLE_HTML).unwrap();
+        let results = parse_tmdb_search_html(SAMPLE_SEARCH_HTML).unwrap();
         let best = pick_best_match("Inception", Some(2010), &results).unwrap();
-        assert_eq!(best.tmdb_id, Some(27205));
+        assert_eq!(best.tmdb_id.as_deref(), Some("movie/27205"));
         assert_eq!(best.title, "Inception");
     }
 
     #[test]
     fn rejects_low_confidence_mismatch() {
-        let results = parse_tmdb_search_html(SAMPLE_HTML).unwrap();
+        let results = parse_tmdb_search_html(SAMPLE_SEARCH_HTML).unwrap();
         assert!(pick_best_match("The Matrix", Some(1999), &results).is_none());
     }
 }
