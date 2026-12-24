@@ -600,14 +600,13 @@ impl Database {
     }
 
     /// Creates a new movie collection.
-    pub fn create_collection(&self, name: &str, description: &str) -> Result<Collection, AppError> {
+    pub fn create_collection(&self, name: &str) -> Result<Collection, AppError> {
         let trimmed_name = name.trim();
         if trimmed_name.is_empty() {
             return Err(AppError::InvalidInput(
                 "collection name cannot be empty".into(),
             ));
         }
-        let trimmed_desc = description.trim();
         let now = current_unix_timestamp();
         let conn = self.lock_conn();
 
@@ -624,33 +623,27 @@ impl Database {
         }
 
         conn.execute(
-            "INSERT INTO collections (name, description, created_at) VALUES (?1, ?2, ?3)",
-            params![trimmed_name, trimmed_desc, now],
+            "INSERT INTO collections (name, description, created_at) VALUES (?1, '', ?2)",
+            params![trimmed_name, now],
         )?;
         let id = conn.last_insert_rowid();
         Ok(Collection {
             id,
             name: trimmed_name.to_string(),
-            description: trimmed_desc.to_string(),
+            description: String::new(),
             created_at: now,
             movie_count: 0,
         })
     }
 
-    /// Updates an existing collection's name and description.
-    pub fn update_collection(
-        &self,
-        id: i64,
-        name: &str,
-        description: &str,
-    ) -> Result<(), AppError> {
+    /// Updates an existing collection's name.
+    pub fn update_collection(&self, id: i64, name: &str) -> Result<(), AppError> {
         let trimmed_name = name.trim();
         if trimmed_name.is_empty() {
             return Err(AppError::InvalidInput(
                 "collection name cannot be empty".into(),
             ));
         }
-        let trimmed_desc = description.trim();
         let conn = self.lock_conn();
 
         let conflict: bool = conn.query_row(
@@ -665,8 +658,8 @@ impl Database {
         }
 
         let affected = conn.execute(
-            "UPDATE collections SET name = ?1, description = ?2 WHERE id = ?3",
-            params![trimmed_name, trimmed_desc, id],
+            "UPDATE collections SET name = ?1 WHERE id = ?2",
+            params![trimmed_name, id],
         )?;
         if affected == 0 {
             return Err(AppError::InvalidInput("collection not found".into()));
@@ -946,31 +939,26 @@ mod tests {
         assert_eq!(db.get_tmdb_api_key().unwrap(), None);
 
         // Create collections
-        let sci_fi = db
-            .create_collection("Sci-Fi", "Space and cyberpunk")
-            .unwrap();
+        let sci_fi = db.create_collection("Sci-Fi").unwrap();
         assert_eq!(sci_fi.name, "Sci-Fi");
-        assert_eq!(sci_fi.description, "Space and cyberpunk");
 
         // Duplicate name (case-insensitive) fails
-        assert!(db.create_collection("sci-fi", "").is_err());
+        assert!(db.create_collection("sci-fi").is_err());
         // Empty name fails
-        assert!(db.create_collection("   ", "").is_err());
+        assert!(db.create_collection("   ").is_err());
 
-        let action = db.create_collection("Action", "").unwrap();
+        let action = db.create_collection("Action").unwrap();
         let all = db.list_collections().unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].name, "Action");
         assert_eq!(all[1].name, "Sci-Fi");
 
         // Update collection
-        db.update_collection(sci_fi.id, "Science Fiction", "Updated desc")
-            .unwrap();
-        assert!(db.update_collection(action.id, "science fiction", "").is_err());
+        db.update_collection(sci_fi.id, "Science Fiction").unwrap();
+        assert!(db.update_collection(action.id, "science fiction").is_err());
 
         let updated = db.list_collections().unwrap();
         assert_eq!(updated[1].name, "Science Fiction");
-        assert_eq!(updated[1].description, "Updated desc");
 
         // Delete collection
         db.delete_collection(action.id).unwrap();
