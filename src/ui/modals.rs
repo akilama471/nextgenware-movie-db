@@ -5,7 +5,9 @@ use eframe::egui;
 use crate::db::IndividualMovieInput;
 use crate::models::Movie;
 use crate::scanner::{ExtractedMovieMetadata, spawn_single_thumbnail_job};
-use crate::tmdb::{MovieSearchResult, spawn_apply_tmdb_match, spawn_tmdb_search};
+use crate::tmdb::{
+    MovieSearchResult, spawn_apply_tmdb_match, spawn_fetch_by_tmdb_id, spawn_tmdb_search,
+};
 use crate::util::{
     format_added_date, format_file_size, open_movie_file, reveal_in_explorer,
 };
@@ -35,6 +37,7 @@ pub(super) struct DetailDraft {
     pub year_text: String,
     pub country: String,
     pub notes: String,
+    pub tmdb_id_input: String,
     pub tmdb_query: String,
     pub tmdb_searching: bool,
     pub tmdb_results: Vec<MovieSearchResult>,
@@ -48,6 +51,7 @@ impl DetailDraft {
             year_text: movie.year.map(|y| y.to_string()).unwrap_or_default(),
             country: movie.country.clone(),
             notes: movie.notes.clone(),
+            tmdb_id_input: movie.tmdb_id.clone().unwrap_or_default(),
             tmdb_query: movie.title.clone(),
             tmdb_searching: false,
             tmdb_results: Vec::new(),
@@ -332,6 +336,7 @@ impl MovieDbApp {
         let mut play_path: Option<String> = None;
         let mut reveal_path: Option<String> = None;
         let mut search_tmdb_query: Option<String> = None;
+        let mut fetch_tmdb_id: Option<String> = None;
         let mut apply_tmdb_result: Option<MovieSearchResult> = None;
 
         egui::Window::new("Movie Details")
@@ -403,15 +408,36 @@ impl MovieDbApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("TMDB Match").strong());
-                                    if let Some(tid) = draft.movie.tmdb_id {
+                                    if let Some(tid) = &draft.movie.tmdb_id {
                                         ui.label(
-                                            egui::RichText::new(format!("(ID: {tid})"))
+                                            egui::RichText::new(format!("({tid})"))
                                                 .small()
                                                 .color(egui::Color32::from_rgb(165, 180, 252)),
                                         );
                                     }
                                 });
                                 ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.tmdb_id_input)
+                                            .hint_text("movie/1560275")
+                                            .desired_width(180.0),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !draft.tmdb_id_input.trim().is_empty(),
+                                            egui::Button::new("Fetch by ID"),
+                                        )
+                                        .on_hover_text(
+                                            "Scrape details from https://www.themoviedb.org/{tmdb_id}",
+                                        )
+                                        .clicked()
+                                    {
+                                        fetch_tmdb_id =
+                                            Some(draft.tmdb_id_input.trim().to_string());
+                                    }
+                                });
+                                ui.add_space(6.0);
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut draft.tmdb_query)
@@ -542,12 +568,27 @@ impl MovieDbApp {
             spawn_tmdb_search(query, self.tmdb_search_tx.clone(), ctx.clone());
         }
 
+        if let Some(tid) = fetch_tmdb_id {
+            self.status_message = format!("Fetching TMDB details for {tid}...");
+            spawn_fetch_by_tmdb_id(
+                std::sync::Arc::clone(&self.db),
+                draft.movie.id,
+                tid,
+                self.posters_dir.clone(),
+                self.scan_tx.clone(),
+                ctx.clone(),
+            );
+        }
+
         if let Some(selected) = apply_tmdb_result {
             draft.title = selected.title.clone();
             if let Some(y) = selected.year {
                 draft.year_text = y.to_string();
             }
-            draft.movie.tmdb_id = selected.tmdb_id;
+            if let Some(tid) = &selected.tmdb_id {
+                draft.tmdb_id_input = tid.clone();
+            }
+            draft.movie.tmdb_id = selected.tmdb_id.clone();
             draft.movie.overview = selected.description.clone();
             self.status_message = format!("Applying TMDB match \"{}\"...", selected.title);
             spawn_apply_tmdb_match(
