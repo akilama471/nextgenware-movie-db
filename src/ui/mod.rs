@@ -10,11 +10,12 @@ use eframe::egui;
 
 use crate::db::Database;
 use crate::error::AppError;
-use crate::models::{Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
+use crate::models::{Movie, MovieQuery, SUPPORTED_EXTENSIONS, SortDirection, SortField, WatchedDirectory};
 use crate::scanner::{
-    LibraryWatcher, ScanProgress, scan_all_directories_progressive, spawn_watcher_loop,
+    LibraryWatcher, ScanProgress, extract_movie_metadata, scan_all_directories_progressive,
+    spawn_watcher_loop,
 };
-use modals::DetailDraft;
+use modals::{AddMovieDraft, DetailDraft};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExtensionFilter {
@@ -54,7 +55,7 @@ pub struct MovieDbApp {
     watcher: LibraryWatcher,
 
     scan_rx: mpsc::Receiver<ScanProgress>,
-    scan_tx: mpsc::Sender<ScanProgress>,
+    pub(super) scan_tx: mpsc::Sender<ScanProgress>,
 
     pub(super) movies: Vec<Movie>,
     pub(super) directories: Vec<WatchedDirectory>,
@@ -68,6 +69,7 @@ pub struct MovieDbApp {
     pub(super) is_scanning: bool,
     pub(super) status_message: String,
     pub(super) show_folders_modal: bool,
+    pub(in crate::ui) add_movie_draft: Option<AddMovieDraft>,
     pub(in crate::ui) detail_draft: Option<DetailDraft>,
 }
 
@@ -122,6 +124,7 @@ impl MovieDbApp {
             is_scanning: false,
             status_message: "Ready".to_string(),
             show_folders_modal: false,
+            add_movie_draft: None,
             detail_draft: None,
         };
 
@@ -178,6 +181,25 @@ impl MovieDbApp {
         });
     }
 
+    pub(super) fn pick_movie_file_for_add(&mut self) {
+        let Some(file_path) = rfd::FileDialog::new()
+            .set_title("Select Movie File")
+            .add_filter("Video Files", &SUPPORTED_EXTENSIONS)
+            .pick_file()
+        else {
+            return;
+        };
+
+        match extract_movie_metadata(&file_path) {
+            Ok(meta) => {
+                self.add_movie_draft = Some(AddMovieDraft::from_extracted(meta));
+            }
+            Err(err) => {
+                self.status_message = format!("Could not read movie file: {err}");
+            }
+        }
+    }
+
     pub(super) fn add_folder_via_dialog(&mut self, ctx: &egui::Context) {
         let Some(folder) = rfd::FileDialog::new()
             .set_title("Select Movie Folder to Watch")
@@ -230,6 +252,10 @@ impl MovieDbApp {
                     self.status_message =
                         format!("Generating thumbnails ({generated}/{total})...");
                 }
+                ScanProgress::SingleThumbnailReady { title } => {
+                    should_reload_movies = true;
+                    self.status_message = format!("Added \"{title}\" with thumbnail.");
+                }
                 ScanProgress::Completed(summary) => {
                     self.is_scanning = false;
                     should_reload_dirs = true;
@@ -265,6 +291,7 @@ impl eframe::App for MovieDbApp {
         self.render_status_bar(ctx);
         self.render_main_content(ctx);
         self.render_folders_modal(ctx);
+        self.render_add_movie_modal(ctx);
         self.render_detail_modal(ctx);
     }
 }

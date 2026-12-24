@@ -43,6 +43,14 @@ impl MovieDbApp {
                     }
 
                     if ui
+                        .button("+ Add Movie")
+                        .on_hover_text("Select an individual movie file to add")
+                        .clicked()
+                    {
+                        self.pick_movie_file_for_add();
+                    }
+
+                    if ui
                         .button(format!("Folders ({})", self.directories.len()))
                         .on_hover_text("Manage watched folders & database location")
                         .clicked()

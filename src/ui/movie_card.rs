@@ -117,6 +117,7 @@ impl MovieDbApp {
             self.detail_draft = Some(DetailDraft {
                 title: movie.title.clone(),
                 year_text: movie.year.map(|y| y.to_string()).unwrap_or_default(),
+                country: movie.country.clone(),
                 notes: movie.notes.clone(),
                 movie,
             });
