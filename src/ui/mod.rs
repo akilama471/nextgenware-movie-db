@@ -15,6 +15,7 @@ use crate::scanner::{
     LibraryWatcher, ScanProgress, extract_movie_metadata, scan_all_directories_progressive,
     spawn_watcher_loop,
 };
+use crate::tmdb::{MovieSearchResult, spawn_tmdb_batch_sync};
 use modals::{AddMovieDraft, DetailDraft};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,11 +52,14 @@ impl ExtensionFilter {
 pub struct MovieDbApp {
     pub(super) db: Arc<Database>,
     pub(super) thumbnails_dir: PathBuf,
+    pub(super) posters_dir: PathBuf,
     pub(super) db_path: PathBuf,
     watcher: LibraryWatcher,
 
     scan_rx: mpsc::Receiver<ScanProgress>,
     pub(super) scan_tx: mpsc::Sender<ScanProgress>,
+    tmdb_search_rx: mpsc::Receiver<Result<Vec<MovieSearchResult>, String>>,
+    pub(super) tmdb_search_tx: mpsc::Sender<Result<Vec<MovieSearchResult>, String>>,
 
     pub(super) movies: Vec<Movie>,
     pub(super) directories: Vec<WatchedDirectory>,
@@ -67,6 +71,7 @@ pub struct MovieDbApp {
     pub(super) watched_only: bool,
 
     pub(super) is_scanning: bool,
+    pub(super) is_syncing_tmdb: bool,
     pub(super) status_message: String,
     pub(super) show_folders_modal: bool,
     pub(in crate::ui) add_movie_draft: Option<AddMovieDraft>,
@@ -85,11 +90,13 @@ impl MovieDbApp {
             .join("nextgenware-movie-db");
         let db_path = app_data_dir.join("movies.db");
         let thumbnails_dir = app_data_dir.join("thumbnails");
+        let posters_dir = app_data_dir.join("posters");
 
         let db = Arc::new(Database::open(&db_path)?);
 
         let (watch_tx, watch_rx) = mpsc::sync_channel(16);
         let (scan_tx, scan_rx) = mpsc::channel();
+        let (tmdb_search_tx, tmdb_search_rx) = mpsc::channel();
 
         let watcher = LibraryWatcher::new(watch_tx)?;
         let initial_dirs: Vec<String> = db
@@ -110,10 +117,13 @@ impl MovieDbApp {
         let mut app = Self {
             db,
             thumbnails_dir,
+            posters_dir,
             db_path,
             watcher,
             scan_rx,
             scan_tx,
+            tmdb_search_rx,
+            tmdb_search_tx,
             movies: Vec::new(),
             directories: Vec::new(),
             search: String::new(),
@@ -122,6 +132,7 @@ impl MovieDbApp {
             extension_filter: ExtensionFilter::All,
             watched_only: false,
             is_scanning: false,
+            is_syncing_tmdb: false,
             status_message: "Ready".to_string(),
             show_folders_modal: false,
             add_movie_draft: None,
@@ -161,6 +172,20 @@ impl MovieDbApp {
             }
             Err(err) => self.status_message = format!("Error loading folders: {err}"),
         }
+    }
+
+    pub(super) fn trigger_tmdb_sync(&mut self, ctx: egui::Context) {
+        if self.is_syncing_tmdb {
+            return;
+        }
+        self.is_syncing_tmdb = true;
+        self.status_message = "Matching movies with TMDB...".to_string();
+        spawn_tmdb_batch_sync(
+            Arc::clone(&self.db),
+            self.posters_dir.clone(),
+            self.scan_tx.clone(),
+            ctx,
+        );
     }
 
     pub(super) fn trigger_background_scan(&mut self, ctx: egui::Context, message: &str) {
@@ -256,6 +281,19 @@ impl MovieDbApp {
                     should_reload_movies = true;
                     self.status_message = format!("Added \"{title}\" with thumbnail.");
                 }
+                ScanProgress::TmdbProgress { synced, total } => {
+                    should_reload_movies = true;
+                    self.status_message = format!("Matching TMDB metadata ({synced}/{total})...");
+                }
+                ScanProgress::TmdbCompleted { matched, total } => {
+                    self.is_syncing_tmdb = false;
+                    should_reload_movies = true;
+                    self.status_message = if total == 0 {
+                        "All movies already matched with TMDB.".to_string()
+                    } else {
+                        format!("TMDB sync complete: {matched}/{total} movie(s) matched.")
+                    };
+                }
                 ScanProgress::Completed(summary) => {
                     self.is_scanning = false;
                     should_reload_dirs = true;
@@ -270,7 +308,27 @@ impl MovieDbApp {
                 }
                 ScanProgress::Error(err) => {
                     self.is_scanning = false;
-                    self.status_message = format!("Scan failed: {err}");
+                    self.is_syncing_tmdb = false;
+                    self.status_message = format!("Error: {err}");
+                }
+            }
+        }
+
+        while let Ok(search_res) = self.tmdb_search_rx.try_recv() {
+            if let Some(draft) = self.detail_draft.as_mut() {
+                draft.tmdb_searching = false;
+                match search_res {
+                    Ok(results) => {
+                        draft.tmdb_error = if results.is_empty() {
+                            Some("No TMDB results found.".to_string())
+                        } else {
+                            None
+                        };
+                        draft.tmdb_results = results;
+                    }
+                    Err(err) => {
+                        draft.tmdb_error = Some(format!("TMDB search failed: {err}"));
+                    }
                 }
             }
         }

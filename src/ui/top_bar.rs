@@ -71,6 +71,19 @@ impl MovieDbApp {
                         self.trigger_background_scan(ctx.clone(), "Scanning watched folders...");
                     }
 
+                    let tmdb_label = if self.is_syncing_tmdb {
+                        "Syncing TMDB..."
+                    } else {
+                        "Sync TMDB"
+                    };
+                    if ui
+                        .add_enabled(!self.is_syncing_tmdb, egui::Button::new(tmdb_label))
+                        .on_hover_text("Fetch TMDB metadata & posters for unmatched movies")
+                        .clicked()
+                    {
+                        self.trigger_tmdb_sync(ctx.clone());
+                    }
+
                     ui.separator();
 
                     let is_name_sort = self.sort_by == SortField::Name;

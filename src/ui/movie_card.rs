@@ -114,13 +114,7 @@ impl MovieDbApp {
             }
         }
         if let Some(movie) = inspect_movie {
-            self.detail_draft = Some(DetailDraft {
-                title: movie.title.clone(),
-                year_text: movie.year.map(|y| y.to_string()).unwrap_or_default(),
-                country: movie.country.clone(),
-                notes: movie.notes.clone(),
-                movie,
-            });
+            self.detail_draft = Some(DetailDraft::from_movie(movie));
         }
     }
 }
@@ -157,8 +151,8 @@ fn render_movie_card(
                 let painter = ui.painter_at(thumb_rect);
                 painter.rect_filled(thumb_rect, 0.0, egui::Color32::from_rgb(15, 18, 26));
 
-                if let Some(thumb) = &movie.thumbnail_path {
-                    let uri = path_to_file_uri(thumb);
+                if let Some(img_path) = movie.poster_path.as_ref().or(movie.thumbnail_path.as_ref()) {
+                    let uri = path_to_file_uri(img_path);
                     egui::Image::from_uri(uri)
                         .maintain_aspect_ratio(true)
                         .fit_to_exact_size(thumb_rect.size())
