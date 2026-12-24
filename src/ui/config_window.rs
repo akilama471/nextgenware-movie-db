@@ -102,26 +102,40 @@ impl MovieDbApp {
             return;
         }
 
-        let mut open = self.config_window.open;
-        let mut collection_action = CollectionAction::None;
-        let mut api_action = ApiConfigAction::None;
+        let viewport_id = egui::ViewportId::from_hash_of("configuration_viewport");
+        let viewport_builder = egui::ViewportBuilder::default()
+            .with_title("Configuration")
+            .with_inner_size([620.0, 520.0])
+            .with_min_inner_size([520.0, 420.0]);
 
-        egui::Window::new("Configuration")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(580.0)
-            .show(ctx, |ui| {
-                // Simple top tab bar
+        ctx.show_viewport_immediate(viewport_id, viewport_builder, |vp_ctx, class| {
+            let mut collection_action = CollectionAction::None;
+            let mut api_action = ApiConfigAction::None;
+            let mut close_clicked = false;
+
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                self.config_window.open = false;
+            }
+
+            let render_body = |ui: &mut egui::Ui,
+                               state: &mut ConfigWindowState,
+                               collections: &[Collection],
+                               all_movies: &[Movie],
+                               directories: &[crate::models::WatchedDirectory],
+                               duplicate_count: usize,
+                               db_path: &std::path::Path,
+                               collection_action: &mut CollectionAction,
+                               api_action: &mut ApiConfigAction,
+                               close_clicked: &mut bool| {
+                // Top tab bar
                 ui.horizontal(|ui| {
                     for tab in ConfigTab::ALL {
-                        let selected = self.config_window.active_tab == tab;
+                        let selected = state.active_tab == tab;
                         if ui.selectable_label(selected, tab.label()).clicked() && !selected {
-                            self.config_window.active_tab = tab;
-                            self.config_window.feedback = None;
-                            self.config_window.confirm_delete_id = None;
-                            self.config_window.editing_collection_id = None;
+                            state.active_tab = tab;
+                            state.feedback = None;
+                            state.confirm_delete_id = None;
+                            state.editing_collection_id = None;
                         }
                     }
                 });
@@ -129,7 +143,7 @@ impl MovieDbApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                if let Some((is_ok, msg)) = &self.config_window.feedback {
+                if let Some((is_ok, msg)) = &state.feedback {
                     let color = if *is_ok {
                         egui::Color32::from_rgb(52, 211, 153)
                     } else {
@@ -139,25 +153,22 @@ impl MovieDbApp {
                     ui.add_space(6.0);
                 }
 
-                match self.config_window.active_tab {
+                match state.active_tab {
                     ConfigTab::Collections => {
-                        collection_action = render_collections_tab(
-                            ui,
-                            &self.collections,
-                            &mut self.config_window,
-                        );
+                        *collection_action =
+                            render_collections_tab(ui, collections, state);
                     }
                     ConfigTab::ApiConfig => {
-                        api_action = render_api_config_tab(ui, &mut self.config_window);
+                        *api_action = render_api_config_tab(ui, state);
                     }
                     ConfigTab::LibrarySummary => {
                         render_library_summary_tab(
                             ui,
-                            &self.all_movies,
-                            &self.directories,
-                            &self.collections,
-                            self.duplicate_groups.len(),
-                            &self.db_path,
+                            all_movies,
+                            directories,
+                            collections,
+                            duplicate_count,
+                            db_path,
                         );
                     }
                 }
@@ -167,17 +178,67 @@ impl MovieDbApp {
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close").clicked() {
-                        self.config_window.open = false;
+                        *close_clicked = true;
                     }
                 });
-            });
+            };
 
-        if !open {
-            self.config_window.open = false;
-        }
+            if class == egui::ViewportClass::Embedded {
+                let mut open = self.config_window.open;
+                egui::Window::new("Configuration")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .default_width(580.0)
+                    .show(vp_ctx, |ui| {
+                        render_body(
+                            ui,
+                            &mut self.config_window,
+                            &self.collections,
+                            &self.all_movies,
+                            &self.directories,
+                            self.duplicate_groups.len(),
+                            &self.db_path,
+                            &mut collection_action,
+                            &mut api_action,
+                            &mut close_clicked,
+                        );
+                    });
+                if !open {
+                    self.config_window.open = false;
+                }
+            } else {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(20, 24, 34))
+                            .inner_margin(egui::Margin::same(16)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        render_body(
+                            ui,
+                            &mut self.config_window,
+                            &self.collections,
+                            &self.all_movies,
+                            &self.directories,
+                            self.duplicate_groups.len(),
+                            &self.db_path,
+                            &mut collection_action,
+                            &mut api_action,
+                            &mut close_clicked,
+                        );
+                    });
+            }
 
-        self.handle_collection_action(collection_action);
-        self.handle_api_config_action(api_action);
+            if close_clicked {
+                self.config_window.open = false;
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+
+            self.handle_collection_action(collection_action);
+            self.handle_api_config_action(api_action);
+        });
     }
 
     fn handle_collection_action(&mut self, action: CollectionAction) {
