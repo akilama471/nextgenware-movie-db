@@ -280,6 +280,7 @@ pub fn parse_tmdb_details_html(html: &str, tmdb_id: &str) -> Result<TmdbMovieDet
 }
 
 /// Scores TMDB search results and returns the best automatic match if confident.
+#[cfg(test)]
 #[must_use]
 pub fn pick_best_match<'a>(
     title: &str,
@@ -346,7 +347,7 @@ pub fn download_poster(
     Ok(Some(output_path))
 }
 
-/// Runs a background batch job matching all unmatched movies (`tmdb_id IS NULL`) via TMDB scraping.
+/// Runs a background batch job syncing only movies that already have a `tmdb_id` set.
 pub fn spawn_tmdb_batch_sync(
     db: Arc<Database>,
     posters_dir: PathBuf,
@@ -354,7 +355,7 @@ pub fn spawn_tmdb_batch_sync(
     repaint_ctx: eframe::egui::Context,
 ) {
     std::thread::spawn(move || {
-        let missing = match db.list_movies_missing_tmdb() {
+        let targets = match db.list_movies_with_tmdb_id() {
             Ok(list) => list,
             Err(err) => {
                 let _ = tx.send(ScanProgress::Error(err.to_string()));
@@ -363,7 +364,7 @@ pub fn spawn_tmdb_batch_sync(
             }
         };
 
-        if missing.is_empty() {
+        if targets.is_empty() {
             let _ = tx.send(ScanProgress::TmdbCompleted {
                 matched: 0,
                 total: 0,
@@ -381,49 +382,25 @@ pub fn spawn_tmdb_batch_sync(
             }
         };
 
-        let total = missing.len();
+        let total = targets.len();
         let mut matched = 0usize;
 
-        for (idx, (movie_id, title, year)) in missing.into_iter().enumerate() {
-            if let Ok(results) = scrape_tmdb_search(&client, &title)
-                && let Some(best) = pick_best_match(&title, year, &results)
-            {
-                let details = best
-                    .tmdb_id
-                    .as_deref()
-                    .and_then(|tid| scrape_movie_details(&client, tid).ok());
-
-                let final_title = details
-                    .as_ref()
-                    .map(|d| d.title.as_str())
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or(&best.title);
-                let final_year = details.as_ref().and_then(|d| d.year).or(best.year);
-                let final_country = details.as_ref().map(|d| d.country.as_str());
-                let final_overview = details
-                    .as_ref()
-                    .map(|d| d.overview.as_str())
-                    .filter(|o| !o.is_empty())
-                    .unwrap_or(&best.description);
-                let final_poster_url = details
-                    .as_ref()
-                    .and_then(|d| d.poster_url.as_deref())
-                    .or(best.poster_url.as_deref());
-
-                let cached_poster = match (best.tmdb_id.as_deref(), final_poster_url) {
-                    (Some(tid), Some(url)) => {
-                        download_poster(&client, url, &posters_dir, tid).ok().flatten()
-                    }
-                    _ => None,
+        for (idx, (movie_id, tmdb_id)) in targets.into_iter().enumerate() {
+            if let Ok(details) = scrape_movie_details(&client, &tmdb_id) {
+                let cached_poster = match details.poster_url.as_deref() {
+                    Some(url) => download_poster(&client, url, &posters_dir, &details.tmdb_id)
+                        .ok()
+                        .flatten(),
+                    None => None,
                 };
                 if db
                     .update_tmdb_match(
                         movie_id,
-                        best.tmdb_id.as_deref(),
-                        Some(final_title),
-                        final_year,
-                        final_country,
-                        final_overview,
+                        Some(&details.tmdb_id),
+                        (!details.title.is_empty()).then_some(details.title.as_str()),
+                        details.year,
+                        (!details.country.is_empty()).then_some(details.country.as_str()),
+                        &details.overview,
                         cached_poster.as_deref().and_then(|p| p.to_str()),
                     )
                     .is_ok()
@@ -589,6 +566,7 @@ fn extract_year(text: &str) -> Option<i32> {
         .filter(|&y| (1888..=2099).contains(&y))
 }
 
+#[cfg(test)]
 fn normalize_title(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
