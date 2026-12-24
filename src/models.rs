@@ -18,7 +18,7 @@ pub struct Movie {
     pub added_at: i64,
     pub thumbnail_path: Option<String>,
     pub poster_path: Option<String>,
-    pub tmdb_id: Option<i64>,
+    pub tmdb_id: Option<String>,
     pub overview: String,
     pub watched: bool,
     pub notes: String,

@@ -89,7 +89,7 @@ impl Database {
                 added_at INTEGER NOT NULL,
                 thumbnail_path TEXT,
                 poster_path TEXT,
-                tmdb_id INTEGER,
+                tmdb_id TEXT,
                 overview TEXT NOT NULL DEFAULT '',
                 watched INTEGER NOT NULL DEFAULT 0,
                 notes TEXT NOT NULL DEFAULT ''
@@ -103,8 +103,13 @@ impl Database {
 
         Self::ensure_column_exists(&conn, "movies", "country", "TEXT NOT NULL DEFAULT ''")?;
         Self::ensure_column_exists(&conn, "movies", "poster_path", "TEXT")?;
-        Self::ensure_column_exists(&conn, "movies", "tmdb_id", "INTEGER")?;
+        Self::ensure_column_exists(&conn, "movies", "tmdb_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "movies", "overview", "TEXT NOT NULL DEFAULT ''")?;
+        conn.execute(
+            "UPDATE movies SET tmdb_id = 'movie/' || CAST(tmdb_id AS TEXT)
+             WHERE tmdb_id IS NOT NULL AND typeof(tmdb_id) = 'integer'",
+            [],
+        )?;
         Ok(())
     }
 
@@ -376,37 +381,42 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     }
 
-    /// Saves matched TMDB metadata (ID, title, year, overview, cached poster) for a movie.
+    /// Saves matched TMDB metadata (ID, title, year, country, overview, cached poster) for a movie.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_tmdb_match(
         &self,
         movie_id: i64,
-        tmdb_id: Option<i64>,
+        tmdb_id: Option<&str>,
         title: Option<&str>,
         year: Option<i32>,
+        country: Option<&str>,
         overview: &str,
         poster_path: Option<&str>,
     ) -> Result<(), AppError> {
         let conn = self.lock_conn();
+        let clean_country = country.map(str::trim).filter(|c| !c.is_empty());
         if let Some(new_title) = title.map(str::trim).filter(|t| !t.is_empty()) {
             conn.execute(
                 "UPDATE movies
                  SET tmdb_id = ?1,
                      title = ?2,
                      year = COALESCE(?3, year),
-                     overview = ?4,
-                     poster_path = COALESCE(?5, poster_path)
-                 WHERE id = ?6",
-                params![tmdb_id, new_title, year, overview, poster_path, movie_id],
+                     country = CASE WHEN country = '' THEN COALESCE(?4, '') ELSE country END,
+                     overview = ?5,
+                     poster_path = COALESCE(?6, poster_path)
+                 WHERE id = ?7",
+                params![tmdb_id, new_title, year, clean_country, overview, poster_path, movie_id],
             )?;
         } else {
             conn.execute(
                 "UPDATE movies
                  SET tmdb_id = ?1,
                      year = COALESCE(?2, year),
-                     overview = ?3,
-                     poster_path = COALESCE(?4, poster_path)
-                 WHERE id = ?5",
-                params![tmdb_id, year, overview, poster_path, movie_id],
+                     country = CASE WHEN country = '' THEN COALESCE(?3, '') ELSE country END,
+                     overview = ?4,
+                     poster_path = COALESCE(?5, poster_path)
+                 WHERE id = ?6",
+                params![tmdb_id, year, clean_country, overview, poster_path, movie_id],
             )?;
         }
         Ok(())
@@ -477,6 +487,11 @@ impl Database {
 
 fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
     let watched_int: i32 = row.get(14)?;
+    let tmdb_id = match row.get::<_, Option<rusqlite::types::Value>>(12)? {
+        Some(rusqlite::types::Value::Text(s)) if !s.trim().is_empty() => Some(s),
+        Some(rusqlite::types::Value::Integer(n)) => Some(format!("movie/{n}")),
+        _ => None,
+    };
     Ok(Movie {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -490,7 +505,7 @@ fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
         added_at: row.get(9)?,
         thumbnail_path: row.get(10)?,
         poster_path: row.get(11)?,
-        tmdb_id: row.get(12)?,
+        tmdb_id,
         overview: row.get(13)?,
         watched: watched_int != 0,
         notes: row.get(15)?,
