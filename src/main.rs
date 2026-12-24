@@ -6,6 +6,7 @@ mod models;
 mod parser;
 mod scanner;
 mod thumbnail;
+mod tmdb;
 mod ui;
 mod util;
 

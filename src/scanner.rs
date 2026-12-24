@@ -96,6 +96,8 @@ pub enum ScanProgress {
     ThumbnailsUpdated { generated: usize, total: usize },
     /// Phase 2 complete: scanning and thumbnail generation finished.
     SingleThumbnailReady { title: String },
+    TmdbProgress { synced: usize, total: usize },
+    TmdbCompleted { matched: usize, total: usize },
     Completed(ScanSummary),
     /// An error occurred during scanning.
     Error(String),
