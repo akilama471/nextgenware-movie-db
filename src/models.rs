@@ -22,6 +22,7 @@ pub struct Movie {
     pub overview: String,
     pub watched: bool,
     pub notes: String,
+    pub is_missing: bool,
 }
 
 /// A directory configured for automatic media scanning.
@@ -58,6 +59,7 @@ pub struct MovieQuery {
     pub sort_dir: SortDirection,
     pub extension_filter: Option<String>,
     pub watched_only: Option<bool>,
+    pub missing_only: Option<bool>,
 }
 
 /// Summary returned after scanning watched directories.

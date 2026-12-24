@@ -94,7 +94,8 @@ impl Database {
                 tmdb_id TEXT,
                 overview TEXT NOT NULL DEFAULT '',
                 watched INTEGER NOT NULL DEFAULT 0,
-                notes TEXT NOT NULL DEFAULT ''
+                notes TEXT NOT NULL DEFAULT '',
+                is_missing INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_movies_title ON movies(title COLLATE NOCASE);
@@ -107,6 +108,7 @@ impl Database {
         Self::ensure_column_exists(&conn, "movies", "poster_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "movies", "tmdb_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "movies", "overview", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column_exists(&conn, "movies", "is_missing", "INTEGER NOT NULL DEFAULT 0")?;
         conn.execute(
             "UPDATE movies SET tmdb_id = 'movie/' || CAST(tmdb_id AS TEXT)
              WHERE tmdb_id IS NOT NULL AND typeof(tmdb_id) = 'integer'",
@@ -234,20 +236,33 @@ impl Database {
         let tx = conn.transaction()?;
 
         let mut existing_paths: HashSet<String> = HashSet::new();
+        let mut already_missing: HashSet<String> = HashSet::new();
         {
-            let mut stmt = tx.prepare("SELECT file_path FROM movies WHERE directory_path = ?1")?;
-            let rows = stmt.query_map(params![dir_path], |row| row.get::<_, String>(0))?;
+            let mut stmt =
+                tx.prepare("SELECT file_path, is_missing FROM movies WHERE directory_path = ?1")?;
+            let rows = stmt.query_map(params![dir_path], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? != 0))
+            })?;
             for row in rows {
-                existing_paths.insert(row?);
+                let (path, is_missing) = row?;
+                existing_paths.insert(path.clone());
+                if is_missing {
+                    already_missing.insert(path);
+                }
             }
         }
 
         let found_paths: HashSet<&str> = found.iter().map(|m| m.file_path.as_str()).collect();
-        let mut removed = 0usize;
+        let mut newly_missing = 0usize;
         for old_path in &existing_paths {
             if !found_paths.contains(old_path.as_str()) {
-                tx.execute("DELETE FROM movies WHERE file_path = ?1", params![old_path])?;
-                removed += 1;
+                if !already_missing.contains(old_path) {
+                    newly_missing += 1;
+                }
+                tx.execute(
+                    "UPDATE movies SET is_missing = 1 WHERE file_path = ?1",
+                    params![old_path],
+                )?;
             }
         }
 
@@ -257,12 +272,13 @@ impl Database {
                 "
                 INSERT INTO movies (
                     title, year, file_name, file_path, directory_path,
-                    extension, file_size, added_at
+                    extension, file_size, added_at, is_missing
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
                 ON CONFLICT(file_path) DO UPDATE SET
                     file_size = excluded.file_size,
-                    directory_path = excluded.directory_path
+                    directory_path = excluded.directory_path,
+                    is_missing = 0
                 ",
             )?;
 
@@ -284,7 +300,7 @@ impl Database {
         }
 
         tx.commit()?;
-        Ok((newly_added, removed))
+        Ok((newly_added, newly_missing))
     }
 
     /// Queries movies matching the search, filter, and sort criteria.
@@ -293,7 +309,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT id, title, year, country, file_name, file_path, directory_path,
                     extension, file_size, added_at, thumbnail_path, poster_path,
-                    tmdb_id, overview, watched, notes
+                    tmdb_id, overview, watched, notes, is_missing
              FROM movies
              WHERE 1 = 1",
         );
@@ -322,6 +338,10 @@ impl Database {
 
         if query.watched_only == Some(true) {
             sql.push_str(" AND watched = 1");
+        }
+
+        if query.missing_only == Some(true) {
+            sql.push_str(" AND is_missing = 1");
         }
 
         let order_clause = match (query.sort_by, query.sort_dir) {
@@ -494,10 +514,53 @@ impl Database {
         )?;
         Ok(id)
     }
+
+    /// Returns `(id, file_path, is_missing)` for every movie in the database.
+    pub fn list_all_movie_paths(&self) -> Result<Vec<(i64, String, bool)>, AppError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT id, file_path, is_missing FROM movies")?;
+        let rows = stmt.query_map([], |row| {
+            let missing_int: i32 = row.get(2)?;
+            Ok((row.get(0)?, row.get(1)?, missing_int != 0))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Batch-updates `is_missing` flags for movies whose existence status changed.
+    pub fn update_missing_statuses(&self, updates: &[(i64, bool)]) -> Result<(), AppError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE movies SET is_missing = ?1 WHERE id = ?2")?;
+            for &(movie_id, is_missing) in updates {
+                stmt.execute(params![i32::from(is_missing), movie_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes a single movie record from the database.
+    pub fn delete_movie(&self, movie_id: i64) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM movies WHERE id = ?1", params![movie_id])?;
+        Ok(())
+    }
+
+    /// Removes all movies currently marked as missing and returns the count removed.
+    pub fn remove_missing_movies(&self) -> Result<usize, AppError> {
+        let conn = self.lock_conn();
+        let removed = conn.execute("DELETE FROM movies WHERE is_missing = 1", [])?;
+        Ok(removed)
+    }
 }
 
 fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
     let watched_int: i32 = row.get(14)?;
+    let missing_int: i32 = row.get(16)?;
     let tmdb_id = match row.get::<_, Option<rusqlite::types::Value>>(12)? {
         Some(rusqlite::types::Value::Text(s)) if !s.trim().is_empty() => Some(s),
         Some(rusqlite::types::Value::Integer(n)) => Some(format!("movie/{n}")),
@@ -520,6 +583,7 @@ fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
         overview: row.get(13)?,
         watched: watched_int != 0,
         notes: row.get(15)?,
+        is_missing: missing_int != 0,
     })
 }
 
@@ -603,10 +667,61 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].title, "Zebra");
 
-        let (added2, removed2) = db
+        let (added2, missing2) = db
             .upsert_scanned_movies("C:/Movies", &[sample_media("Alpha", 200)])
             .unwrap();
-        assert_eq!((added2, removed2), (0, 1));
+        assert_eq!((added2, missing2), (0, 1));
+
+        let missing_movies = db
+            .query_movies(&MovieQuery {
+                missing_only: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(missing_movies.len(), 1);
+        assert_eq!(missing_movies[0].title, "Zebra");
+        assert!(missing_movies[0].is_missing);
+
+        assert_eq!(db.remove_missing_movies().unwrap(), 1);
+        assert_eq!(db.query_movies(&MovieQuery::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_status_updates_and_delete_work() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db
+            .add_individual_movie(&IndividualMovieInput {
+                title: "Dune".to_string(),
+                year: Some(2021),
+                country: String::new(),
+                tmdb_id: None,
+                overview: String::new(),
+                file_name: "Dune.mkv".to_string(),
+                file_path: "E:/Movies/Dune.mkv".to_string(),
+                directory_path: "E:/Movies".to_string(),
+                extension: "mkv".to_string(),
+                file_size: 4_000_000,
+                added_at: 1_700_000_000,
+            })
+            .unwrap();
+
+        assert_eq!(
+            db.list_all_movie_paths().unwrap(),
+            vec![(id, "E:/Movies/Dune.mkv".to_string(), false)]
+        );
+
+        db.update_missing_statuses(&[(id, true)]).unwrap();
+        let missing = db
+            .query_movies(&MovieQuery {
+                missing_only: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].is_missing);
+
+        db.delete_movie(id).unwrap();
+        assert!(db.query_movies(&MovieQuery::default()).unwrap().is_empty());
     }
 
     #[test]

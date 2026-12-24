@@ -98,6 +98,8 @@ pub enum ScanProgress {
     SingleThumbnailReady { title: String },
     TmdbProgress { synced: usize, total: usize },
     TmdbCompleted { matched: usize, total: usize },
+    FileValidationProgress { checked: usize, total: usize, missing: usize },
+    FileValidationCompleted { total: usize, missing: usize },
     Completed(ScanSummary),
     /// An error occurred during scanning.
     Error(String),
@@ -366,6 +368,60 @@ pub fn extract_movie_metadata(path: &Path) -> Result<ExtractedMovieMetadata, App
         file_size,
         added_at,
     })
+}
+
+/// Spawns a non-blocking background job that checks whether all indexed movie files exist on disk.
+pub fn spawn_file_validation_job(
+    db: Arc<Database>,
+    tx: mpsc::Sender<ScanProgress>,
+    repaint_ctx: eframe::egui::Context,
+) {
+    std::thread::spawn(move || {
+        let entries = match db.list_all_movie_paths() {
+            Ok(list) => list,
+            Err(err) => {
+                let _ = tx.send(ScanProgress::Error(err.to_string()));
+                repaint_ctx.request_repaint();
+                return;
+            }
+        };
+
+        let total = entries.len();
+        let mut missing_count = 0usize;
+        let mut changes = Vec::new();
+
+        for (idx, (movie_id, file_path, was_missing)) in entries.into_iter().enumerate() {
+            let is_missing = !Path::new(&file_path).is_file();
+            if is_missing {
+                missing_count += 1;
+            }
+            if is_missing != was_missing {
+                changes.push((movie_id, is_missing));
+            }
+
+            let checked = idx + 1;
+            if checked.is_multiple_of(25) || checked == total {
+                let _ = tx.send(ScanProgress::FileValidationProgress {
+                    checked,
+                    total,
+                    missing: missing_count,
+                });
+                repaint_ctx.request_repaint();
+            }
+        }
+
+        if let Err(err) = db.update_missing_statuses(&changes) {
+            let _ = tx.send(ScanProgress::Error(err.to_string()));
+            repaint_ctx.request_repaint();
+            return;
+        }
+
+        let _ = tx.send(ScanProgress::FileValidationCompleted {
+            total,
+            missing: missing_count,
+        });
+        repaint_ctx.request_repaint();
+    });
 }
 
 /// Generates a thumbnail for a single newly added movie on a background thread.
