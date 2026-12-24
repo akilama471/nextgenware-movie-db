@@ -289,9 +289,9 @@ impl MovieDbApp {
                     self.is_syncing_tmdb = false;
                     should_reload_movies = true;
                     self.status_message = if total == 0 {
-                        "All movies already matched with TMDB.".to_string()
+                        "No movies with a TMDB ID to sync.".to_string()
                     } else {
-                        format!("TMDB sync complete: {matched}/{total} movie(s) matched.")
+                        format!("TMDB sync complete: {matched}/{total} movie(s) synced.")
                     };
                 }
                 ScanProgress::Completed(summary) => {

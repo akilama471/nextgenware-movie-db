@@ -78,7 +78,7 @@ impl MovieDbApp {
                     };
                     if ui
                         .add_enabled(!self.is_syncing_tmdb, egui::Button::new(tmdb_label))
-                        .on_hover_text("Fetch TMDB metadata & posters for unmatched movies")
+                        .on_hover_text("Fetch TMDB details & posters for movies with a TMDB ID")
                         .clicked()
                     {
                         self.trigger_tmdb_sync(ctx.clone());
