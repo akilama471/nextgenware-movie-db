@@ -47,7 +47,7 @@ impl MovieDbApp {
                         .on_hover_text("Select an individual movie file to add")
                         .clicked()
                     {
-                        self.pick_movie_file_for_add();
+                        self.pick_movie_file_for_add(ctx);
                     }
 
                     if ui

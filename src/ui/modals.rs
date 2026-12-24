@@ -5,12 +5,11 @@ use eframe::egui;
 use crate::db::IndividualMovieInput;
 use crate::models::Movie;
 use crate::scanner::{ExtractedMovieMetadata, spawn_single_thumbnail_job};
-use crate::tmdb::{
-    MovieSearchResult, spawn_apply_tmdb_match, spawn_fetch_by_tmdb_id, spawn_tmdb_search,
-};
+use crate::tmdb::{spawn_apply_tmdb_match, spawn_fetch_by_tmdb_id, spawn_tmdb_search};
 use crate::util::{
     format_added_date, format_file_size, open_movie_file, reveal_in_explorer,
 };
+use super::tmdb_search::{TmdbSearchAction, TmdbSearchState, render_tmdb_search_panel};
 use super::{MovieDbApp, primary_button};
 
 pub(super) struct AddMovieDraft {
@@ -18,14 +17,21 @@ pub(super) struct AddMovieDraft {
     pub title: String,
     pub year_text: String,
     pub country: String,
+    pub tmdb_id_input: String,
+    pub overview: String,
+    pub tmdb_search: TmdbSearchState,
 }
 
 impl AddMovieDraft {
     pub(super) fn from_extracted(meta: ExtractedMovieMetadata) -> Self {
+        let search_query = meta.title.clone();
         Self {
             title: meta.title.clone(),
             year_text: meta.year.map(|y| y.to_string()).unwrap_or_default(),
             country: meta.country.clone(),
+            tmdb_id_input: String::new(),
+            overview: String::new(),
+            tmdb_search: TmdbSearchState::with_query(search_query),
             meta,
         }
     }
@@ -38,24 +44,20 @@ pub(super) struct DetailDraft {
     pub country: String,
     pub notes: String,
     pub tmdb_id_input: String,
-    pub tmdb_query: String,
-    pub tmdb_searching: bool,
-    pub tmdb_results: Vec<MovieSearchResult>,
-    pub tmdb_error: Option<String>,
+    pub tmdb_search: TmdbSearchState,
 }
 
 impl DetailDraft {
     pub(super) fn from_movie(movie: Movie) -> Self {
+        let mut tmdb_search = TmdbSearchState::with_query(movie.title.clone());
+        tmdb_search.selected_tmdb_id = movie.tmdb_id.clone();
         Self {
             title: movie.title.clone(),
             year_text: movie.year.map(|y| y.to_string()).unwrap_or_default(),
             country: movie.country.clone(),
             notes: movie.notes.clone(),
             tmdb_id_input: movie.tmdb_id.clone().unwrap_or_default(),
-            tmdb_query: movie.title.clone(),
-            tmdb_searching: false,
-            tmdb_results: Vec::new(),
-            tmdb_error: None,
+            tmdb_search,
             movie,
         }
     }
@@ -192,71 +194,89 @@ impl MovieDbApp {
         let mut save_clicked = false;
         let mut cancel_clicked = false;
         let mut change_file_clicked = false;
+        let mut search_action = TmdbSearchAction::None;
 
         egui::Window::new("Add Movie")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(480.0)
+            .default_width(820.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Selected File").strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Change File...").clicked() {
-                            change_file_clicked = true;
-                        }
+                ui.columns(2, |cols| {
+                    // Left column: Movie fields
+                    cols[0].horizontal(|ui| {
+                        ui.label(egui::RichText::new("Selected File").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Change File...").clicked() {
+                                change_file_clicked = true;
+                            }
+                        });
                     });
-                });
-                ui.label(
-                    egui::RichText::new(&draft.meta.file_path)
-                        .small()
-                        .color(egui::Color32::from_rgb(156, 163, 175)),
-                );
-                ui.add_space(10.0);
-
-                ui.label("Movie Name");
-                ui.add(egui::TextEdit::singleline(&mut draft.title).desired_width(f32::INFINITY));
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label("Year");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.year_text)
-                                .hint_text("e.g. 2010")
-                                .desired_width(120.0),
-                        );
-                    });
-                    ui.add_space(12.0);
-                    ui.vertical(|ui| {
-                        ui.label("Country");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.country)
-                                .hint_text("e.g. USA")
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-                });
-                ui.add_space(10.0);
-
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(15, 19, 28))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 45, 61)))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "File: {} • Size: {} • Format: {}",
-                                draft.meta.file_name,
-                                format_file_size(draft.meta.file_size),
-                                draft.meta.extension.to_uppercase(),
-                            ))
+                    cols[0].label(
+                        egui::RichText::new(&draft.meta.file_path)
                             .small()
                             .color(egui::Color32::from_rgb(156, 163, 175)),
-                        );
+                    );
+                    cols[0].add_space(10.0);
+
+                    cols[0].label("Movie Name");
+                    cols[0].add(
+                        egui::TextEdit::singleline(&mut draft.title).desired_width(f32::INFINITY),
+                    );
+                    cols[0].add_space(8.0);
+
+                    cols[0].horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label("Year");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.year_text)
+                                    .hint_text("e.g. 2010")
+                                    .desired_width(110.0),
+                            );
+                        });
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.label("Country");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.country)
+                                    .hint_text("e.g. USA")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
                     });
+                    cols[0].add_space(8.0);
+
+                    cols[0].label("TMDB ID (auto-filled on double-click)");
+                    cols[0].add(
+                        egui::TextEdit::singleline(&mut draft.tmdb_id_input)
+                            .hint_text("movie/1560275")
+                            .desired_width(f32::INFINITY),
+                    );
+                    cols[0].add_space(10.0);
+
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(15, 19, 28))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 45, 61)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(&mut cols[0], |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "File: {} • Size: {} • Format: {}",
+                                    draft.meta.file_name,
+                                    format_file_size(draft.meta.file_size),
+                                    draft.meta.extension.to_uppercase(),
+                                ))
+                                .small()
+                                .color(egui::Color32::from_rgb(156, 163, 175)),
+                            );
+                        });
+
+                    // Right column: TMDB search results UI
+                    search_action =
+                        render_tmdb_search_panel(&mut cols[1], &mut draft.tmdb_search, 270.0);
+                });
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -283,17 +303,44 @@ impl MovieDbApp {
 
         if change_file_clicked {
             self.add_movie_draft = Some(draft);
-            self.pick_movie_file_for_add();
+            self.pick_movie_file_for_add(ctx);
             return;
+        }
+
+        match search_action {
+            TmdbSearchAction::Search(query) => {
+                draft.tmdb_search.searching = true;
+                draft.tmdb_search.error = None;
+                spawn_tmdb_search(query, self.tmdb_search_tx.clone(), ctx.clone());
+            }
+            TmdbSearchAction::Selected(selected) => {
+                draft.title = selected.title.clone();
+                if let Some(y) = selected.year {
+                    draft.year_text = y.to_string();
+                }
+                if !selected.description.is_empty() {
+                    draft.overview = selected.description.clone();
+                }
+                if let Some(tid) = selected.tmdb_id {
+                    draft.tmdb_id_input = tid.clone();
+                    draft.tmdb_search.selected_tmdb_id = Some(tid.clone());
+                    self.status_message = format!("Selected TMDB match \"{}\" ({tid}).", selected.title);
+                }
+            }
+            TmdbSearchAction::None => {}
         }
 
         if save_clicked {
             let trimmed_title = draft.title.trim().to_string();
             let parsed_year = draft.year_text.trim().parse::<i32>().ok();
+            let tmdb_id = (!draft.tmdb_id_input.trim().is_empty())
+                .then(|| draft.tmdb_id_input.trim().to_string());
             let input = IndividualMovieInput {
                 title: trimmed_title.clone(),
                 year: parsed_year,
                 country: draft.country.trim().to_string(),
+                tmdb_id: tmdb_id.clone(),
+                overview: draft.overview.clone(),
                 file_name: draft.meta.file_name.clone(),
                 file_path: draft.meta.file_path.clone(),
                 directory_path: draft.meta.directory_path.clone(),
@@ -314,6 +361,16 @@ impl MovieDbApp {
                         self.scan_tx.clone(),
                         ctx.clone(),
                     );
+                    if let Some(tid) = tmdb_id {
+                        spawn_fetch_by_tmdb_id(
+                            std::sync::Arc::clone(&self.db),
+                            movie_id,
+                            tid,
+                            self.posters_dir.clone(),
+                            self.scan_tx.clone(),
+                            ctx.clone(),
+                        );
+                    }
                 }
                 Err(err) => {
                     self.status_message = format!("Failed to add movie: {err}");
@@ -335,9 +392,8 @@ impl MovieDbApp {
         let mut close_clicked = false;
         let mut play_path: Option<String> = None;
         let mut reveal_path: Option<String> = None;
-        let mut search_tmdb_query: Option<String> = None;
         let mut fetch_tmdb_id: Option<String> = None;
-        let mut apply_tmdb_result: Option<MovieSearchResult> = None;
+        let mut detail_search_action = TmdbSearchAction::None;
 
         egui::Window::new("Movie Details")
             .open(&mut open)
@@ -438,68 +494,11 @@ impl MovieDbApp {
                                     }
                                 });
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut draft.tmdb_query)
-                                            .hint_text("Search TMDB by title...")
-                                            .desired_width(300.0),
-                                    );
-                                    let btn_label = if draft.tmdb_searching {
-                                        "Searching..."
-                                    } else {
-                                        "Search TMDB"
-                                    };
-                                    if ui
-                                        .add_enabled(
-                                            !draft.tmdb_searching
-                                                && !draft.tmdb_query.trim().is_empty(),
-                                            egui::Button::new(btn_label),
-                                        )
-                                        .clicked()
-                                    {
-                                        search_tmdb_query =
-                                            Some(draft.tmdb_query.trim().to_string());
-                                    }
-                                });
-
-                                if let Some(err) = &draft.tmdb_error {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(err)
-                                            .small()
-                                            .color(egui::Color32::from_rgb(248, 113, 113)),
-                                    );
-                                }
-
-                                for result in draft.tmdb_results.iter().take(5) {
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            let header = match result.year {
-                                                Some(y) => format!("{} ({y})", result.title),
-                                                None => result.title.clone(),
-                                            };
-                                            ui.label(egui::RichText::new(header).strong());
-                                            if !result.description.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new(&result.description)
-                                                        .small()
-                                                        .color(egui::Color32::from_rgb(
-                                                            156, 163, 175,
-                                                        )),
-                                                );
-                                            }
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("Apply").clicked() {
-                                                    apply_tmdb_result = Some(result.clone());
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
+                                detail_search_action = render_tmdb_search_panel(
+                                    ui,
+                                    &mut draft.tmdb_search,
+                                    180.0,
+                                );
                             });
 
                         ui.add_space(8.0);
@@ -562,12 +561,6 @@ impl MovieDbApp {
                 });
             });
 
-        if let Some(query) = search_tmdb_query {
-            draft.tmdb_searching = true;
-            draft.tmdb_error = None;
-            spawn_tmdb_search(query, self.tmdb_search_tx.clone(), ctx.clone());
-        }
-
         if let Some(tid) = fetch_tmdb_id {
             self.status_message = format!("Fetching TMDB details for {tid}...");
             spawn_fetch_by_tmdb_id(
@@ -580,25 +573,34 @@ impl MovieDbApp {
             );
         }
 
-        if let Some(selected) = apply_tmdb_result {
-            draft.title = selected.title.clone();
-            if let Some(y) = selected.year {
-                draft.year_text = y.to_string();
+        match detail_search_action {
+            TmdbSearchAction::Search(query) => {
+                draft.tmdb_search.searching = true;
+                draft.tmdb_search.error = None;
+                spawn_tmdb_search(query, self.tmdb_search_tx.clone(), ctx.clone());
             }
-            if let Some(tid) = &selected.tmdb_id {
-                draft.tmdb_id_input = tid.clone();
+            TmdbSearchAction::Selected(selected) => {
+                draft.title = selected.title.clone();
+                if let Some(y) = selected.year {
+                    draft.year_text = y.to_string();
+                }
+                if let Some(tid) = &selected.tmdb_id {
+                    draft.tmdb_id_input = tid.clone();
+                    draft.tmdb_search.selected_tmdb_id = Some(tid.clone());
+                }
+                draft.movie.tmdb_id = selected.tmdb_id.clone();
+                draft.movie.overview = selected.description.clone();
+                self.status_message = format!("Applying TMDB match \"{}\"...", selected.title);
+                spawn_apply_tmdb_match(
+                    std::sync::Arc::clone(&self.db),
+                    draft.movie.id,
+                    selected,
+                    self.posters_dir.clone(),
+                    self.scan_tx.clone(),
+                    ctx.clone(),
+                );
             }
-            draft.movie.tmdb_id = selected.tmdb_id.clone();
-            draft.movie.overview = selected.description.clone();
-            self.status_message = format!("Applying TMDB match \"{}\"...", selected.title);
-            spawn_apply_tmdb_match(
-                std::sync::Arc::clone(&self.db),
-                draft.movie.id,
-                selected,
-                self.posters_dir.clone(),
-                self.scan_tx.clone(),
-                ctx.clone(),
-            );
+            TmdbSearchAction::None => {}
         }
 
         if let Some(path) = play_path

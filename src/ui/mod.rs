@@ -1,6 +1,7 @@
 mod modals;
 mod movie_card;
 mod status_bar;
+mod tmdb_search;
 mod top_bar;
 
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use crate::scanner::{
     LibraryWatcher, ScanProgress, extract_movie_metadata, scan_all_directories_progressive,
     spawn_watcher_loop,
 };
-use crate::tmdb::{MovieSearchResult, spawn_tmdb_batch_sync};
+use crate::tmdb::{MovieSearchResult, spawn_tmdb_batch_sync, spawn_tmdb_search};
 use modals::{AddMovieDraft, DetailDraft};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,7 +207,7 @@ impl MovieDbApp {
         });
     }
 
-    pub(super) fn pick_movie_file_for_add(&mut self) {
+    pub(super) fn pick_movie_file_for_add(&mut self, ctx: &egui::Context) {
         let Some(file_path) = rfd::FileDialog::new()
             .set_title("Select Movie File")
             .add_filter("Video Files", &SUPPORTED_EXTENSIONS)
@@ -217,7 +218,16 @@ impl MovieDbApp {
 
         match extract_movie_metadata(&file_path) {
             Ok(meta) => {
-                self.add_movie_draft = Some(AddMovieDraft::from_extracted(meta));
+                let mut draft = AddMovieDraft::from_extracted(meta);
+                if !draft.title.trim().is_empty() {
+                    draft.tmdb_search.searching = true;
+                    spawn_tmdb_search(
+                        draft.title.clone(),
+                        self.tmdb_search_tx.clone(),
+                        ctx.clone(),
+                    );
+                }
+                self.add_movie_draft = Some(draft);
             }
             Err(err) => {
                 self.status_message = format!("Could not read movie file: {err}");
@@ -315,21 +325,28 @@ impl MovieDbApp {
         }
 
         while let Ok(search_res) = self.tmdb_search_rx.try_recv() {
-            if let Some(draft) = self.detail_draft.as_mut() {
-                draft.tmdb_searching = false;
-                match search_res {
+            let apply_to = |state: &mut tmdb_search::TmdbSearchState| {
+                state.searching = false;
+                match &search_res {
                     Ok(results) => {
-                        draft.tmdb_error = if results.is_empty() {
+                        state.error = if results.is_empty() {
                             Some("No TMDB results found.".to_string())
                         } else {
                             None
                         };
-                        draft.tmdb_results = results;
+                        state.results = results.clone();
                     }
                     Err(err) => {
-                        draft.tmdb_error = Some(format!("TMDB search failed: {err}"));
+                        state.error = Some(format!("TMDB search failed: {err}"));
                     }
                 }
+            };
+
+            if let Some(draft) = self.add_movie_draft.as_mut() {
+                apply_to(&mut draft.tmdb_search);
+            }
+            if let Some(draft) = self.detail_draft.as_mut() {
+                apply_to(&mut draft.tmdb_search);
             }
         }
 
