@@ -15,7 +15,8 @@ use crate::db::Database;
 use crate::duplicates::{DuplicateGroup, duplicate_id_set, group_library_duplicates};
 use crate::error::AppError;
 use crate::models::{
-    Collection, Movie, MovieQuery, SUPPORTED_EXTENSIONS, SortDirection, SortField, WatchedDirectory,
+    Collection, Genre, Language, Movie, MovieQuery, SUPPORTED_EXTENSIONS, SortDirection, SortField,
+    WatchedDirectory,
 };
 use crate::scanner::{
     LibraryWatcher, ScanProgress, extract_movie_metadata, scan_all_directories_progressive,
@@ -45,6 +46,8 @@ pub struct MovieDbApp {
     pub(super) missing_count: usize,
     pub(super) directories: Vec<WatchedDirectory>,
     pub(super) collections: Vec<Collection>,
+    pub(super) genres: Vec<Genre>,
+    pub(super) languages: Vec<Language>,
 
     pub(super) search: String,
     pub(super) sort_by: SortField,
@@ -115,6 +118,8 @@ impl MovieDbApp {
             missing_count: 0,
             directories: Vec::new(),
             collections: Vec::new(),
+            genres: Vec::new(),
+            languages: Vec::new(),
             search: String::new(),
             sort_by: SortField::Name,
             sort_dir: SortDirection::Asc,
@@ -132,6 +137,8 @@ impl MovieDbApp {
 
         app.reload_directories();
         app.reload_collections();
+        app.reload_genres();
+        app.reload_languages();
         app.reload_api_key();
         app.reload_movies();
         app.trigger_background_scan(cc.egui_ctx.clone(), "Running startup scan...");
