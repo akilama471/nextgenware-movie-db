@@ -1,6 +1,7 @@
 use eframe::egui;
 
 use crate::models::{SortDirection, SortField};
+use super::config_window::ConfigTab;
 use super::{ExtensionFilter, MovieDbApp};
 
 const FLUENT_BG: egui::Color32 = egui::Color32::from_rgb(24, 29, 41);
@@ -29,6 +30,7 @@ enum FluentIcon {
     Copy,
     AlertTriangle,
     Search,
+    Settings,
 }
 
 impl MovieDbApp {
@@ -162,6 +164,15 @@ impl MovieDbApp {
                         .clicked()
                         {
                             self.trigger_file_validation(ctx.clone());
+                        }
+
+                        if fluent_button(ui, FluentIcon::Settings, "Config", false, true)
+                            .on_hover_text(
+                                "Open Configuration (Collections, TMDB API Key, Library Summary)",
+                            )
+                            .clicked()
+                        {
+                            self.open_config_window(ConfigTab::Collections);
                         }
 
                         // Right-aligned Fluent Search Box
@@ -652,6 +663,14 @@ fn draw_icon(
         FluentIcon::Search => {
             painter.circle_stroke(p(0.42, 0.42), rect.width() * 0.27, stroke);
             painter.line_segment([p(0.62, 0.62), p(0.86, 0.86)], stroke);
+        }
+        FluentIcon::Settings => {
+            painter.circle_stroke(rect.center(), rect.width() * 0.22, stroke);
+            painter.circle_stroke(rect.center(), rect.width() * 0.36, stroke);
+            painter.line_segment([p(0.5, 0.08), p(0.5, 0.2)], stroke);
+            painter.line_segment([p(0.5, 0.8), p(0.5, 0.92)], stroke);
+            painter.line_segment([p(0.08, 0.5), p(0.2, 0.5)], stroke);
+            painter.line_segment([p(0.8, 0.5), p(0.92, 0.5)], stroke);
         }
     }
 }

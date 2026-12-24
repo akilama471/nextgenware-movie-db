@@ -1,3 +1,4 @@
+mod config_window;
 mod modals;
 mod movie_card;
 mod status_bar;
@@ -13,12 +14,15 @@ use eframe::egui;
 use crate::db::Database;
 use crate::duplicates::{DuplicateGroup, duplicate_id_set, group_library_duplicates};
 use crate::error::AppError;
-use crate::models::{Movie, MovieQuery, SUPPORTED_EXTENSIONS, SortDirection, SortField, WatchedDirectory};
+use crate::models::{
+    Collection, Movie, MovieQuery, SUPPORTED_EXTENSIONS, SortDirection, SortField, WatchedDirectory,
+};
 use crate::scanner::{
     LibraryWatcher, ScanProgress, extract_movie_metadata, scan_all_directories_progressive,
     spawn_file_validation_job, spawn_watcher_loop,
 };
 use crate::tmdb::{MovieSearchResult, spawn_tmdb_batch_sync, spawn_tmdb_search};
+use config_window::ConfigWindowState;
 use modals::{AddMovieDraft, DetailDraft};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +74,7 @@ pub struct MovieDbApp {
     pub(super) duplicate_movie_ids: HashSet<i64>,
     pub(super) missing_count: usize,
     pub(super) directories: Vec<WatchedDirectory>,
+    pub(super) collections: Vec<Collection>,
 
     pub(super) search: String,
     pub(super) sort_by: SortField,
@@ -84,6 +89,7 @@ pub struct MovieDbApp {
     pub(super) is_validating_files: bool,
     pub(super) status_message: String,
     pub(super) show_folders_modal: bool,
+    pub(in crate::ui) config_window: ConfigWindowState,
     pub(in crate::ui) add_movie_draft: Option<AddMovieDraft>,
     pub(in crate::ui) detail_draft: Option<DetailDraft>,
 }
@@ -140,6 +146,7 @@ impl MovieDbApp {
             duplicate_movie_ids: HashSet::new(),
             missing_count: 0,
             directories: Vec::new(),
+            collections: Vec::new(),
             search: String::new(),
             sort_by: SortField::Name,
             sort_dir: SortDirection::Asc,
@@ -152,11 +159,14 @@ impl MovieDbApp {
             is_validating_files: false,
             status_message: "Ready".to_string(),
             show_folders_modal: false,
+            config_window: ConfigWindowState::default(),
             add_movie_draft: None,
             detail_draft: None,
         };
 
         app.reload_directories();
+        app.reload_collections();
+        app.reload_api_key();
         app.reload_movies();
         app.trigger_background_scan(cc.egui_ctx.clone(), "Running startup scan...");
         app.trigger_file_validation(cc.egui_ctx.clone());
@@ -426,6 +436,7 @@ impl eframe::App for MovieDbApp {
         self.render_status_bar(ctx);
         self.render_main_content(ctx);
         self.render_folders_modal(ctx);
+        self.render_config_window(ctx);
         self.render_add_movie_modal(ctx);
         self.render_detail_modal(ctx);
     }
