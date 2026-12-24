@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::db::IndividualMovieInput;
+use crate::duplicates::{DuplicateReason, find_potential_duplicates};
 use crate::models::Movie;
 use crate::scanner::{ExtractedMovieMetadata, spawn_single_thumbnail_job};
 use crate::tmdb::{spawn_apply_tmdb_match, spawn_fetch_by_tmdb_id, spawn_tmdb_search};
@@ -196,6 +197,18 @@ impl MovieDbApp {
         let mut change_file_clicked = false;
         let mut search_action = TmdbSearchAction::None;
 
+        let tmdb_candidate = (!draft.tmdb_id_input.trim().is_empty())
+            .then_some(draft.tmdb_id_input.trim());
+        let potential_duplicates = find_potential_duplicates(
+            &self.all_movies,
+            &draft.meta.file_path,
+            &draft.title,
+            tmdb_candidate,
+        );
+        let has_exact_path = potential_duplicates
+            .iter()
+            .any(|m| m.reason == DuplicateReason::FilePath);
+
         egui::Window::new("Add Movie")
             .open(&mut open)
             .collapsible(false)
@@ -273,6 +286,64 @@ impl MovieDbApp {
                             );
                         });
 
+                    if !potential_duplicates.is_empty() {
+                        cols[0].add_space(8.0);
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(245, 158, 11, 120),
+                            ))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::same(10))
+                            .show(&mut cols[0], |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "⚠ Potential Duplicate Detected ({} match{})",
+                                        potential_duplicates.len(),
+                                        if potential_duplicates.len() == 1 { "" } else { "es" }
+                                    ))
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(252, 211, 77)),
+                                );
+                                ui.add_space(4.0);
+                                for dup in potential_duplicates.iter().take(3) {
+                                    let year_str = dup
+                                        .movie
+                                        .year
+                                        .map(|y| format!(" ({y})"))
+                                        .unwrap_or_default();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "• {}{} [{} • {} • {}]",
+                                            dup.movie.title,
+                                            year_str,
+                                            dup.reason.label(),
+                                            dup.movie.extension.to_uppercase(),
+                                            format_file_size(dup.movie.file_size),
+                                        ))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(254, 243, 199)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&dup.movie.file_path)
+                                            .small()
+                                            .color(egui::Color32::from_rgb(203, 213, 225)),
+                                    );
+                                }
+                                if potential_duplicates.len() > 3 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "...and {} more",
+                                            potential_duplicates.len() - 3
+                                        ))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(252, 211, 77)),
+                                    );
+                                }
+                            });
+                    }
+
                     // Right column: TMDB search results UI
                     search_action =
                         render_tmdb_search_panel(&mut cols[1], &mut draft.tmdb_search, 270.0);
@@ -282,11 +353,18 @@ impl MovieDbApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_save = !draft.title.trim().is_empty();
+                        let save_label = if has_exact_path {
+                            "Update Existing"
+                        } else if !potential_duplicates.is_empty() {
+                            "Add Anyway"
+                        } else {
+                            "Add Movie"
+                        };
                         if ui
                             .add_enabled(
                                 can_save,
                                 egui::Button::new(
-                                    egui::RichText::new("Add Movie").color(egui::Color32::WHITE),
+                                    egui::RichText::new(save_label).color(egui::Color32::WHITE),
                                 )
                                 .fill(egui::Color32::from_rgb(79, 70, 229)),
                             )
@@ -390,6 +468,7 @@ impl MovieDbApp {
         let mut open = true;
         let mut save_clicked = false;
         let mut close_clicked = false;
+        let mut remove_clicked = false;
         let mut play_path: Option<String> = None;
         let mut reveal_path: Option<String> = None;
         let mut fetch_tmdb_id: Option<String> = None;
@@ -405,6 +484,30 @@ impl MovieDbApp {
                 egui::ScrollArea::vertical()
                     .max_height(520.0)
                     .show(ui, |ui| {
+                        if draft.movie.is_missing {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgba_unmultiplied(239, 68, 68, 120),
+                                ))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("⚠ Movie file is missing from disk")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(252, 165, 165)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&draft.movie.file_path)
+                                            .small()
+                                            .color(egui::Color32::from_rgb(254, 202, 202)),
+                                    );
+                                });
+                            ui.add_space(8.0);
+                        }
+
                         ui.label("Title");
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.title)
@@ -540,6 +643,15 @@ impl MovieDbApp {
                     if ui.button("Open Folder").clicked() {
                         reveal_path = Some(draft.movie.file_path.clone());
                     }
+                    if ui
+                        .button(
+                            egui::RichText::new("Remove from Library")
+                                .color(egui::Color32::from_rgb(248, 113, 113)),
+                        )
+                        .clicked()
+                    {
+                        remove_clicked = true;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_save = !draft.title.trim().is_empty();
                         if ui
@@ -612,6 +724,20 @@ impl MovieDbApp {
             && let Err(err) = reveal_in_explorer(&path)
         {
             self.status_message = err;
+        }
+
+        if remove_clicked {
+            match self.db.delete_movie(draft.movie.id) {
+                Ok(()) => {
+                    self.reload_movies();
+                    self.status_message = format!("Removed \"{}\" from library.", draft.movie.title);
+                }
+                Err(err) => {
+                    self.status_message = format!("Failed to remove movie: {err}");
+                    self.detail_draft = Some(draft);
+                }
+            }
+            return;
         }
 
         if save_clicked {

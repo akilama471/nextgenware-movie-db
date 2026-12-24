@@ -84,6 +84,19 @@ impl MovieDbApp {
                         self.trigger_tmdb_sync(ctx.clone());
                     }
 
+                    let check_label = if self.is_validating_files {
+                        "Checking..."
+                    } else {
+                        "Check Files"
+                    };
+                    if ui
+                        .add_enabled(!self.is_validating_files, egui::Button::new(check_label))
+                        .on_hover_text("Validate in background that all movie files still exist on disk")
+                        .clicked()
+                    {
+                        self.trigger_file_validation(ctx.clone());
+                    }
+
                     ui.separator();
 
                     let is_name_sort = self.sort_by == SortField::Name;
@@ -153,6 +166,36 @@ impl MovieDbApp {
                     {
                         self.watched_only = !self.watched_only;
                         filter_changed = true;
+                    }
+
+                    if !self.duplicate_groups.is_empty() || self.show_duplicates_only {
+                        let dup_label = format!("Duplicates ({})", self.duplicate_groups.len());
+                        if ui
+                            .selectable_label(self.show_duplicates_only, dup_label)
+                            .on_hover_text("Group and inspect duplicate movies in your library")
+                            .clicked()
+                        {
+                            self.show_duplicates_only = !self.show_duplicates_only;
+                            if self.show_duplicates_only {
+                                self.show_missing_only = false;
+                            }
+                            filter_changed = true;
+                        }
+                    }
+
+                    if self.missing_count > 0 || self.show_missing_only {
+                        let missing_label = format!("Missing ({})", self.missing_count);
+                        if ui
+                            .selectable_label(self.show_missing_only, missing_label)
+                            .on_hover_text("Show movies whose files were not found on disk")
+                            .clicked()
+                        {
+                            self.show_missing_only = !self.show_missing_only;
+                            if self.show_missing_only {
+                                self.show_duplicates_only = false;
+                            }
+                            filter_changed = true;
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
