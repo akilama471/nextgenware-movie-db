@@ -25,36 +25,6 @@ use crate::tmdb::{MovieSearchResult, spawn_tmdb_batch_sync, spawn_tmdb_search};
 use config_window::ConfigWindowState;
 use modals::{AddMovieDraft, DetailDraft};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExtensionFilter {
-    All,
-    Mp4,
-    Avi,
-    Mkv,
-}
-
-impl ExtensionFilter {
-    pub(super) const ALL: [Self; 4] = [Self::All, Self::Mp4, Self::Avi, Self::Mkv];
-
-    pub(super) const fn label(self) -> &'static str {
-        match self {
-            Self::All => "ALL",
-            Self::Mp4 => "MP4",
-            Self::Avi => "AVI",
-            Self::Mkv => "MKV",
-        }
-    }
-
-    fn as_query_str(self) -> Option<String> {
-        match self {
-            Self::All => None,
-            Self::Mp4 => Some("mp4".to_string()),
-            Self::Avi => Some("avi".to_string()),
-            Self::Mkv => Some("mkv".to_string()),
-        }
-    }
-}
-
 /// Main eframe application state for NextGenWare Movie DB.
 pub struct MovieDbApp {
     pub(super) db: Arc<Database>,
@@ -79,7 +49,6 @@ pub struct MovieDbApp {
     pub(super) search: String,
     pub(super) sort_by: SortField,
     pub(super) sort_dir: SortDirection,
-    pub(super) extension_filter: ExtensionFilter,
     pub(super) watched_only: bool,
     pub(super) show_duplicates_only: bool,
     pub(super) show_missing_only: bool,
@@ -149,7 +118,6 @@ impl MovieDbApp {
             search: String::new(),
             sort_by: SortField::Name,
             sort_dir: SortDirection::Asc,
-            extension_filter: ExtensionFilter::All,
             watched_only: false,
             show_duplicates_only: false,
             show_missing_only: false,
@@ -193,7 +161,7 @@ impl MovieDbApp {
             },
             sort_by: self.sort_by,
             sort_dir: self.sort_dir,
-            extension_filter: self.extension_filter.as_query_str(),
+            extension_filter: None,
             watched_only: Some(self.watched_only),
             missing_only: self.show_missing_only.then_some(true),
         };

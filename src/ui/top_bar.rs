@@ -2,7 +2,7 @@ use eframe::egui;
 
 use crate::models::{SortDirection, SortField};
 use super::config_window::ConfigTab;
-use super::{ExtensionFilter, MovieDbApp};
+use super::MovieDbApp;
 
 const FLUENT_BG: egui::Color32 = egui::Color32::from_rgb(24, 29, 41);
 const FLUENT_SURFACE: egui::Color32 = egui::Color32::from_rgb(32, 39, 54);
@@ -223,24 +223,6 @@ impl MovieDbApp {
                                     self.sort_dir = SortDirection::Desc;
                                 }
                                 filter_changed = true;
-                            }
-                        });
-
-                        // Format segmented group
-                        fluent_pill_group(ui, |ui| {
-                            for ext in ExtensionFilter::ALL {
-                                if fluent_pill_toggle(
-                                    ui,
-                                    None,
-                                    ext.label(),
-                                    self.extension_filter == ext,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    self.extension_filter = ext;
-                                    filter_changed = true;
-                                }
                             }
                         });
 
