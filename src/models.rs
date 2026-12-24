@@ -35,6 +35,17 @@ pub struct WatchedDirectory {
     pub movie_count: i64,
 }
 
+/// A user-defined movie collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    #[allow(dead_code)]
+    pub created_at: i64,
+    pub movie_count: i64,
+}
+
 /// Field used to sort the movie library.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortField {

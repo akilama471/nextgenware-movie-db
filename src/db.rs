@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::AppError;
-use crate::models::{Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
+use crate::models::{Collection, Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
 
 /// Scanned media metadata ready to be persisted into SQLite.
 #[derive(Debug, Clone)]
@@ -101,6 +101,24 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_movies_title ON movies(title COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_movies_added_at ON movies(added_at);
             CREATE INDEX IF NOT EXISTS idx_movies_dir ON movies(directory_path);
+
+            CREATE TABLE IF NOT EXISTS collections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                description TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS movie_collections (
+                movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+                collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                PRIMARY KEY (movie_id, collection_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -556,6 +574,150 @@ impl Database {
         let removed = conn.execute("DELETE FROM movies WHERE is_missing = 1", [])?;
         Ok(removed)
     }
+
+    /// Lists all user-defined collections ordered by name, along with their movie counts.
+    pub fn list_collections(&self) -> Result<Vec<Collection>, AppError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "
+            SELECT c.id, c.name, c.description, c.created_at, COUNT(mc.movie_id) AS movie_count
+            FROM collections c
+            LEFT JOIN movie_collections mc ON mc.collection_id = c.id
+            GROUP BY c.id
+            ORDER BY c.name COLLATE NOCASE ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Collection {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                created_at: row.get(3)?,
+                movie_count: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Creates a new movie collection.
+    pub fn create_collection(&self, name: &str, description: &str) -> Result<Collection, AppError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "collection name cannot be empty".into(),
+            ));
+        }
+        let trimmed_desc = description.trim();
+        let now = current_unix_timestamp();
+        let conn = self.lock_conn();
+
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM collections WHERE name = ?1 COLLATE NOCASE)",
+                params![trimmed_name],
+                |row| row.get(0),
+            )?;
+        if exists {
+            return Err(AppError::InvalidInput(format!(
+                "collection \"{trimmed_name}\" already exists"
+            )));
+        }
+
+        conn.execute(
+            "INSERT INTO collections (name, description, created_at) VALUES (?1, ?2, ?3)",
+            params![trimmed_name, trimmed_desc, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Collection {
+            id,
+            name: trimmed_name.to_string(),
+            description: trimmed_desc.to_string(),
+            created_at: now,
+            movie_count: 0,
+        })
+    }
+
+    /// Updates an existing collection's name and description.
+    pub fn update_collection(
+        &self,
+        id: i64,
+        name: &str,
+        description: &str,
+    ) -> Result<(), AppError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "collection name cannot be empty".into(),
+            ));
+        }
+        let trimmed_desc = description.trim();
+        let conn = self.lock_conn();
+
+        let conflict: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE name = ?1 COLLATE NOCASE AND id != ?2)",
+            params![trimmed_name, id],
+            |row| row.get(0),
+        )?;
+        if conflict {
+            return Err(AppError::InvalidInput(format!(
+                "collection \"{trimmed_name}\" already exists"
+            )));
+        }
+
+        let affected = conn.execute(
+            "UPDATE collections SET name = ?1, description = ?2 WHERE id = ?3",
+            params![trimmed_name, trimmed_desc, id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::InvalidInput("collection not found".into()));
+        }
+        Ok(())
+    }
+
+    /// Deletes a collection by ID.
+    pub fn delete_collection(&self, id: i64) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Retrieves a stored application setting by key.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+    }
+
+    /// Sets or clears an application setting. Empty values remove the key.
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
+        let trimmed = value.trim();
+        let conn = self.lock_conn();
+        if trimmed.is_empty() {
+            conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        } else {
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, trimmed],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Returns the configured TMDB API key, if any.
+    pub fn get_tmdb_api_key(&self) -> Result<Option<String>, AppError> {
+        self.get_setting("tmdb_api_key")
+    }
+
+    /// Saves or clears the TMDB API key.
+    pub fn set_tmdb_api_key(&self, api_key: &str) -> Result<(), AppError> {
+        self.set_setting("tmdb_api_key", api_key)
+    }
 }
 
 fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
@@ -773,5 +935,53 @@ mod tests {
         .unwrap();
         let with_tmdb = db.list_movies_with_tmdb_id().unwrap();
         assert_eq!(with_tmdb, vec![(id, "movie/496243".to_string())]);
+    }
+
+    #[test]
+    fn collection_crud_and_tmdb_api_key_settings_work() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Initially empty
+        assert!(db.list_collections().unwrap().is_empty());
+        assert_eq!(db.get_tmdb_api_key().unwrap(), None);
+
+        // Create collections
+        let sci_fi = db
+            .create_collection("Sci-Fi", "Space and cyberpunk")
+            .unwrap();
+        assert_eq!(sci_fi.name, "Sci-Fi");
+        assert_eq!(sci_fi.description, "Space and cyberpunk");
+
+        // Duplicate name (case-insensitive) fails
+        assert!(db.create_collection("sci-fi", "").is_err());
+        // Empty name fails
+        assert!(db.create_collection("   ", "").is_err());
+
+        let action = db.create_collection("Action", "").unwrap();
+        let all = db.list_collections().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "Action");
+        assert_eq!(all[1].name, "Sci-Fi");
+
+        // Update collection
+        db.update_collection(sci_fi.id, "Science Fiction", "Updated desc")
+            .unwrap();
+        assert!(db.update_collection(action.id, "science fiction", "").is_err());
+
+        let updated = db.list_collections().unwrap();
+        assert_eq!(updated[1].name, "Science Fiction");
+        assert_eq!(updated[1].description, "Updated desc");
+
+        // Delete collection
+        db.delete_collection(action.id).unwrap();
+        assert_eq!(db.list_collections().unwrap().len(), 1);
+
+        // TMDB API key setting
+        db.set_tmdb_api_key("  test-key-123  ").unwrap();
+        assert_eq!(db.get_tmdb_api_key().unwrap(), Some("test-key-123".into()));
+
+        // Clearing with whitespace removes the setting
+        db.set_tmdb_api_key("   ").unwrap();
+        assert_eq!(db.get_tmdb_api_key().unwrap(), None);
     }
 }
