@@ -11,7 +11,7 @@ use crate::util::{
     format_added_date, format_file_size, open_movie_file, reveal_in_explorer,
 };
 use super::tmdb_search::{TmdbSearchAction, TmdbSearchState, render_tmdb_search_panel};
-use super::{MovieDbApp, primary_button};
+use super::MovieDbApp;
 
 pub(super) struct AddMovieDraft {
     pub meta: ExtractedMovieMetadata,
@@ -65,127 +65,6 @@ impl DetailDraft {
 }
 
 impl MovieDbApp {
-    pub(super) fn render_folders_modal(&mut self, ctx: &egui::Context) {
-        if !self.show_folders_modal {
-            return;
-        }
-
-        let mut open = true;
-        let mut remove_id: Option<i64> = None;
-        let mut trigger_add = false;
-
-        egui::Window::new("Watched Movie Folders")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(520.0)
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(99, 102, 241, 24))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(99, 102, 241, 60),
-                    ))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("SQLite Database Location").strong());
-                        ui.label(
-                            egui::RichText::new(self.db_path.to_string_lossy().as_ref())
-                                .small()
-                                .color(egui::Color32::from_rgb(156, 163, 175)),
-                        );
-                    });
-
-                ui.add_space(10.0);
-
-                if self.directories.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
-                            "No folders configured yet. Add a folder to automatically scan for .mp4, .avi, and .mkv files.",
-                        )
-                        .color(egui::Color32::from_rgb(156, 163, 175)),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            for dir in &self.directories {
-                                egui::Frame::NONE
-                                    .fill(egui::Color32::from_rgb(24, 29, 41))
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        egui::Color32::from_rgb(44, 52, 70),
-                                    ))
-                                    .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(egui::RichText::new(&dir.path).strong());
-                                                let word = if dir.movie_count == 1 {
-                                                    "movie"
-                                                } else {
-                                                    "movies"
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} {word} indexed",
-                                                        dir.movie_count
-                                                    ))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(156, 163, 175)),
-                                                );
-                                            });
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .button(
-                                                            egui::RichText::new("Remove").color(
-                                                                egui::Color32::from_rgb(
-                                                                    248, 113, 113,
-                                                                ),
-                                                            ),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        remove_id = Some(dir.id);
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-                                ui.add_space(6.0);
-                            }
-                        });
-                }
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "+ Add Folder").clicked() {
-                        trigger_add = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            self.show_folders_modal = false;
-                        }
-                    });
-                });
-            });
-
-        if !open {
-            self.show_folders_modal = false;
-        }
-        if let Some(id) = remove_id {
-            self.remove_folder(id);
-        }
-        if trigger_add {
-            self.add_folder_via_dialog(ctx);
-        }
-    }
-
     pub(super) fn render_add_movie_modal(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.add_movie_draft.take() else {
             return;

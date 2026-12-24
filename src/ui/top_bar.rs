@@ -20,7 +20,6 @@ enum FluentIcon {
     Film,
     FolderPlus,
     FilePlus,
-    Folder,
     Refresh,
     CloudSync,
     ShieldCheck,
@@ -95,19 +94,6 @@ impl MovieDbApp {
                             .clicked()
                         {
                             self.pick_movie_file_for_add(ctx);
-                        }
-
-                        if fluent_button(
-                            ui,
-                            FluentIcon::Folder,
-                            &format!("Folders ({})", self.directories.len()),
-                            false,
-                            true,
-                        )
-                        .on_hover_text("Manage watched folders & database location")
-                        .clicked()
-                        {
-                            self.show_folders_modal = true;
                         }
 
                         let rescan_label = if self.is_scanning {
@@ -596,14 +582,6 @@ fn draw_icon(
             painter.line_segment([p(0.2, 0.88), p(0.2, 0.12)], stroke);
             painter.line_segment([p(0.51, 0.45), p(0.51, 0.73)], stroke);
             painter.line_segment([p(0.37, 0.59), p(0.65, 0.59)], stroke);
-        }
-        FluentIcon::Folder => {
-            painter.line_segment([p(0.1, 0.22), p(0.4, 0.22)], stroke);
-            painter.line_segment([p(0.4, 0.22), p(0.5, 0.34)], stroke);
-            painter.line_segment([p(0.5, 0.34), p(0.9, 0.34)], stroke);
-            painter.line_segment([p(0.9, 0.34), p(0.9, 0.82)], stroke);
-            painter.line_segment([p(0.9, 0.82), p(0.1, 0.82)], stroke);
-            painter.line_segment([p(0.1, 0.82), p(0.1, 0.22)], stroke);
         }
         FluentIcon::Refresh => {
             painter.circle_stroke(rect.center(), rect.width() * 0.34, stroke);

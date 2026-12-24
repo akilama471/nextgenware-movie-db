@@ -8,16 +8,23 @@ use super::{MovieDbApp, primary_button};
 pub(super) enum ConfigTab {
     #[default]
     Collections,
+    Folders,
     ApiConfig,
     LibrarySummary,
 }
 
 impl ConfigTab {
-    const ALL: [Self; 3] = [Self::Collections, Self::ApiConfig, Self::LibrarySummary];
+    const ALL: [Self; 4] = [
+        Self::Collections,
+        Self::Folders,
+        Self::ApiConfig,
+        Self::LibrarySummary,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Collections => "Collections",
+            Self::Folders => "Folders",
             Self::ApiConfig => "API Config",
             Self::LibrarySummary => "Library Summary",
         }
@@ -57,6 +64,12 @@ enum ApiConfigAction {
     None,
     SaveKey(String),
     ClearKey,
+}
+
+enum FolderAction {
+    None,
+    Add,
+    Remove(i64),
 }
 
 impl MovieDbApp {
@@ -108,6 +121,7 @@ impl MovieDbApp {
 
         ctx.show_viewport_immediate(viewport_id, viewport_builder, |vp_ctx, class| {
             let mut collection_action = CollectionAction::None;
+            let mut folder_action = FolderAction::None;
             let mut api_action = ApiConfigAction::None;
             let mut close_clicked = false;
 
@@ -123,6 +137,7 @@ impl MovieDbApp {
                                duplicate_count: usize,
                                db_path: &std::path::Path,
                                collection_action: &mut CollectionAction,
+                               folder_action: &mut FolderAction,
                                api_action: &mut ApiConfigAction,
                                close_clicked: &mut bool| {
                 // Top tab bar
@@ -155,6 +170,9 @@ impl MovieDbApp {
                     ConfigTab::Collections => {
                         *collection_action =
                             render_collections_tab(ui, collections, state);
+                    }
+                    ConfigTab::Folders => {
+                        *folder_action = render_folders_tab(ui, directories);
                     }
                     ConfigTab::ApiConfig => {
                         *api_action = render_api_config_tab(ui, state);
@@ -199,6 +217,7 @@ impl MovieDbApp {
                             self.duplicate_groups.len(),
                             &self.db_path,
                             &mut collection_action,
+                            &mut folder_action,
                             &mut api_action,
                             &mut close_clicked,
                         );
@@ -223,6 +242,7 @@ impl MovieDbApp {
                             self.duplicate_groups.len(),
                             &self.db_path,
                             &mut collection_action,
+                            &mut folder_action,
                             &mut api_action,
                             &mut close_clicked,
                         );
@@ -235,8 +255,23 @@ impl MovieDbApp {
             }
 
             self.handle_collection_action(collection_action);
+            self.handle_folder_action(vp_ctx, folder_action);
             self.handle_api_config_action(api_action);
         });
+    }
+
+    fn handle_folder_action(&mut self, ctx: &egui::Context, action: FolderAction) {
+        match action {
+            FolderAction::None => {}
+            FolderAction::Add => {
+                self.add_folder_via_dialog(ctx);
+            }
+            FolderAction::Remove(id) => {
+                self.remove_folder(id);
+                self.config_window.feedback =
+                    Some((true, "Removed watched folder.".to_string()));
+            }
+        }
     }
 
     fn handle_collection_action(&mut self, action: CollectionAction) {
@@ -454,6 +489,88 @@ fn render_collections_tab(
                                 );
                             });
                         }
+                    });
+                ui.add_space(6.0);
+            }
+        });
+
+    action
+}
+
+fn render_folders_tab(
+    ui: &mut egui::Ui,
+    directories: &[crate::models::WatchedDirectory],
+) -> FolderAction {
+    let mut action = FolderAction::None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("Watched Folders ({})", directories.len())).strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if primary_button(ui, "+ Add Folder").clicked() {
+                action = FolderAction::Add;
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    if directories.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "No folders configured yet. Add a folder to automatically scan for .mp4, .avi, and .mkv files.",
+            )
+            .color(egui::Color32::from_rgb(156, 163, 175)),
+        );
+        return action;
+    }
+
+    egui::ScrollArea::vertical()
+        .max_height(300.0)
+        .show(ui, |ui| {
+            for dir in directories {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(24, 29, 41))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(44, 52, 70),
+                    ))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&dir.path).strong());
+                                let word = if dir.movie_count == 1 {
+                                    "movie"
+                                } else {
+                                    "movies"
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {word} indexed",
+                                        dir.movie_count
+                                    ))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(156, 163, 175)),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(
+                                            egui::RichText::new("Remove").color(
+                                                egui::Color32::from_rgb(248, 113, 113),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = FolderAction::Remove(dir.id);
+                                    }
+                                },
+                            );
+                        });
                     });
                 ui.add_space(6.0);
             }

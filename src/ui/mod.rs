@@ -88,7 +88,6 @@ pub struct MovieDbApp {
     pub(super) is_syncing_tmdb: bool,
     pub(super) is_validating_files: bool,
     pub(super) status_message: String,
-    pub(super) show_folders_modal: bool,
     pub(in crate::ui) config_window: ConfigWindowState,
     pub(in crate::ui) add_movie_draft: Option<AddMovieDraft>,
     pub(in crate::ui) detail_draft: Option<DetailDraft>,
@@ -158,7 +157,6 @@ impl MovieDbApp {
             is_syncing_tmdb: false,
             is_validating_files: false,
             status_message: "Ready".to_string(),
-            show_folders_modal: false,
             config_window: ConfigWindowState::default(),
             add_movie_draft: None,
             detail_draft: None,
@@ -435,7 +433,6 @@ impl eframe::App for MovieDbApp {
         self.render_top_bar(ctx);
         self.render_status_bar(ctx);
         self.render_main_content(ctx);
-        self.render_folders_modal(ctx);
         self.render_config_window(ctx);
         self.render_add_movie_modal(ctx);
         self.render_detail_modal(ctx);
