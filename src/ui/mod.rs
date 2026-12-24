@@ -1,52 +1,29 @@
+mod config_window;
 mod modals;
 mod movie_card;
 mod status_bar;
+mod tmdb_search;
 mod top_bar;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use eframe::egui;
 
 use crate::db::Database;
+use crate::duplicates::{DuplicateGroup, duplicate_id_set, group_library_duplicates};
 use crate::error::AppError;
-use crate::models::{Movie, MovieQuery, SUPPORTED_EXTENSIONS, SortDirection, SortField, WatchedDirectory};
+use crate::models::{
+    Collection, Movie, MovieQuery, SUPPORTED_EXTENSIONS, SortDirection, SortField, WatchedDirectory,
+};
 use crate::scanner::{
     LibraryWatcher, ScanProgress, extract_movie_metadata, scan_all_directories_progressive,
-    spawn_watcher_loop,
+    spawn_file_validation_job, spawn_watcher_loop,
 };
-use crate::tmdb::{MovieSearchResult, spawn_tmdb_batch_sync};
+use crate::tmdb::{MovieSearchResult, spawn_tmdb_batch_sync, spawn_tmdb_search};
+use config_window::ConfigWindowState;
 use modals::{AddMovieDraft, DetailDraft};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExtensionFilter {
-    All,
-    Mp4,
-    Avi,
-    Mkv,
-}
-
-impl ExtensionFilter {
-    pub(super) const ALL: [Self; 4] = [Self::All, Self::Mp4, Self::Avi, Self::Mkv];
-
-    pub(super) const fn label(self) -> &'static str {
-        match self {
-            Self::All => "ALL",
-            Self::Mp4 => "MP4",
-            Self::Avi => "AVI",
-            Self::Mkv => "MKV",
-        }
-    }
-
-    fn as_query_str(self) -> Option<String> {
-        match self {
-            Self::All => None,
-            Self::Mp4 => Some("mp4".to_string()),
-            Self::Avi => Some("avi".to_string()),
-            Self::Mkv => Some("mkv".to_string()),
-        }
-    }
-}
 
 /// Main eframe application state for NextGenWare Movie DB.
 pub struct MovieDbApp {
@@ -62,18 +39,25 @@ pub struct MovieDbApp {
     pub(super) tmdb_search_tx: mpsc::Sender<Result<Vec<MovieSearchResult>, String>>,
 
     pub(super) movies: Vec<Movie>,
+    pub(super) all_movies: Vec<Movie>,
+    pub(super) duplicate_groups: Vec<DuplicateGroup>,
+    pub(super) duplicate_movie_ids: HashSet<i64>,
+    pub(super) missing_count: usize,
     pub(super) directories: Vec<WatchedDirectory>,
+    pub(super) collections: Vec<Collection>,
 
     pub(super) search: String,
     pub(super) sort_by: SortField,
     pub(super) sort_dir: SortDirection,
-    pub(super) extension_filter: ExtensionFilter,
     pub(super) watched_only: bool,
+    pub(super) show_duplicates_only: bool,
+    pub(super) show_missing_only: bool,
 
     pub(super) is_scanning: bool,
     pub(super) is_syncing_tmdb: bool,
+    pub(super) is_validating_files: bool,
     pub(super) status_message: String,
-    pub(super) show_folders_modal: bool,
+    pub(in crate::ui) config_window: ConfigWindowState,
     pub(in crate::ui) add_movie_draft: Option<AddMovieDraft>,
     pub(in crate::ui) detail_draft: Option<DetailDraft>,
 }
@@ -125,27 +109,50 @@ impl MovieDbApp {
             tmdb_search_rx,
             tmdb_search_tx,
             movies: Vec::new(),
+            all_movies: Vec::new(),
+            duplicate_groups: Vec::new(),
+            duplicate_movie_ids: HashSet::new(),
+            missing_count: 0,
             directories: Vec::new(),
+            collections: Vec::new(),
             search: String::new(),
             sort_by: SortField::Name,
             sort_dir: SortDirection::Asc,
-            extension_filter: ExtensionFilter::All,
             watched_only: false,
+            show_duplicates_only: false,
+            show_missing_only: false,
             is_scanning: false,
             is_syncing_tmdb: false,
+            is_validating_files: false,
             status_message: "Ready".to_string(),
-            show_folders_modal: false,
+            config_window: ConfigWindowState::default(),
             add_movie_draft: None,
             detail_draft: None,
         };
 
         app.reload_directories();
+        app.reload_collections();
+        app.reload_api_key();
         app.reload_movies();
         app.trigger_background_scan(cc.egui_ctx.clone(), "Running startup scan...");
+        app.trigger_file_validation(cc.egui_ctx.clone());
         Ok(app)
     }
 
     pub(super) fn reload_movies(&mut self) {
+        if let Ok(all) = self.db.query_movies(&MovieQuery::default()) {
+            self.duplicate_groups = group_library_duplicates(&all);
+            self.duplicate_movie_ids = duplicate_id_set(&self.duplicate_groups);
+            self.missing_count = all.iter().filter(|m| m.is_missing).count();
+            self.all_movies = all;
+        }
+        if self.show_duplicates_only && self.duplicate_groups.is_empty() {
+            self.show_duplicates_only = false;
+        }
+        if self.show_missing_only && self.missing_count == 0 {
+            self.show_missing_only = false;
+        }
+
         let query = MovieQuery {
             search: if self.search.trim().is_empty() {
                 None
@@ -154,8 +161,9 @@ impl MovieDbApp {
             },
             sort_by: self.sort_by,
             sort_dir: self.sort_dir,
-            extension_filter: self.extension_filter.as_query_str(),
+            extension_filter: None,
             watched_only: Some(self.watched_only),
+            missing_only: self.show_missing_only.then_some(true),
         };
         match self.db.query_movies(&query) {
             Ok(movies) => self.movies = movies,
@@ -188,6 +196,14 @@ impl MovieDbApp {
         );
     }
 
+    pub(super) fn trigger_file_validation(&mut self, ctx: egui::Context) {
+        if self.is_validating_files {
+            return;
+        }
+        self.is_validating_files = true;
+        spawn_file_validation_job(Arc::clone(&self.db), self.scan_tx.clone(), ctx);
+    }
+
     pub(super) fn trigger_background_scan(&mut self, ctx: egui::Context, message: &str) {
         if self.is_scanning {
             return;
@@ -206,7 +222,7 @@ impl MovieDbApp {
         });
     }
 
-    pub(super) fn pick_movie_file_for_add(&mut self) {
+    pub(super) fn pick_movie_file_for_add(&mut self, ctx: &egui::Context) {
         let Some(file_path) = rfd::FileDialog::new()
             .set_title("Select Movie File")
             .add_filter("Video Files", &SUPPORTED_EXTENSIONS)
@@ -217,7 +233,16 @@ impl MovieDbApp {
 
         match extract_movie_metadata(&file_path) {
             Ok(meta) => {
-                self.add_movie_draft = Some(AddMovieDraft::from_extracted(meta));
+                let mut draft = AddMovieDraft::from_extracted(meta);
+                if !draft.title.trim().is_empty() {
+                    draft.tmdb_search.searching = true;
+                    spawn_tmdb_search(
+                        draft.title.clone(),
+                        self.tmdb_search_tx.clone(),
+                        ctx.clone(),
+                    );
+                }
+                self.add_movie_draft = Some(draft);
             }
             Err(err) => {
                 self.status_message = format!("Could not read movie file: {err}");
@@ -294,12 +319,32 @@ impl MovieDbApp {
                         format!("TMDB sync complete: {matched}/{total} movie(s) synced.")
                     };
                 }
+                ScanProgress::FileValidationProgress {
+                    checked,
+                    total,
+                    missing,
+                } => {
+                    self.status_message = if missing > 0 {
+                        format!("Checking files ({checked}/{total}, {missing} missing)...")
+                    } else {
+                        format!("Checking files ({checked}/{total})...")
+                    };
+                }
+                ScanProgress::FileValidationCompleted { total, missing } => {
+                    self.is_validating_files = false;
+                    should_reload_movies = true;
+                    self.status_message = if missing == 0 {
+                        format!("File check complete: all {total} file(s) found.")
+                    } else {
+                        format!("File check complete: {missing} of {total} file(s) missing.")
+                    };
+                }
                 ScanProgress::Completed(summary) => {
                     self.is_scanning = false;
                     should_reload_dirs = true;
                     should_reload_movies = true;
                     self.status_message = format!(
-                        "Scanned {} folder(s): {} movie(s), {} added, {} removed",
+                        "Scanned {} folder(s): {} movie(s), {} added, {} marked missing",
                         summary.scanned_dirs,
                         summary.total_found,
                         summary.newly_added,
@@ -309,27 +354,35 @@ impl MovieDbApp {
                 ScanProgress::Error(err) => {
                     self.is_scanning = false;
                     self.is_syncing_tmdb = false;
+                    self.is_validating_files = false;
                     self.status_message = format!("Error: {err}");
                 }
             }
         }
 
         while let Ok(search_res) = self.tmdb_search_rx.try_recv() {
-            if let Some(draft) = self.detail_draft.as_mut() {
-                draft.tmdb_searching = false;
-                match search_res {
+            let apply_to = |state: &mut tmdb_search::TmdbSearchState| {
+                state.searching = false;
+                match &search_res {
                     Ok(results) => {
-                        draft.tmdb_error = if results.is_empty() {
+                        state.error = if results.is_empty() {
                             Some("No TMDB results found.".to_string())
                         } else {
                             None
                         };
-                        draft.tmdb_results = results;
+                        state.results = results.clone();
                     }
                     Err(err) => {
-                        draft.tmdb_error = Some(format!("TMDB search failed: {err}"));
+                        state.error = Some(format!("TMDB search failed: {err}"));
                     }
                 }
+            };
+
+            if let Some(draft) = self.add_movie_draft.as_mut() {
+                apply_to(&mut draft.tmdb_search);
+            }
+            if let Some(draft) = self.detail_draft.as_mut() {
+                apply_to(&mut draft.tmdb_search);
             }
         }
 
@@ -348,7 +401,7 @@ impl eframe::App for MovieDbApp {
         self.render_top_bar(ctx);
         self.render_status_bar(ctx);
         self.render_main_content(ctx);
-        self.render_folders_modal(ctx);
+        self.render_config_window(ctx);
         self.render_add_movie_modal(ctx);
         self.render_detail_modal(ctx);
     }

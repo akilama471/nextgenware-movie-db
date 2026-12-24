@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::AppError;
-use crate::models::{Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
+use crate::models::{Collection, Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
 
 /// Scanned media metadata ready to be persisted into SQLite.
 #[derive(Debug, Clone)]
@@ -27,6 +27,8 @@ pub struct IndividualMovieInput {
     pub title: String,
     pub year: Option<i32>,
     pub country: String,
+    pub tmdb_id: Option<String>,
+    pub overview: String,
     pub file_name: String,
     pub file_path: String,
     pub directory_path: String,
@@ -92,12 +94,31 @@ impl Database {
                 tmdb_id TEXT,
                 overview TEXT NOT NULL DEFAULT '',
                 watched INTEGER NOT NULL DEFAULT 0,
-                notes TEXT NOT NULL DEFAULT ''
+                notes TEXT NOT NULL DEFAULT '',
+                is_missing INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_movies_title ON movies(title COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_movies_added_at ON movies(added_at);
             CREATE INDEX IF NOT EXISTS idx_movies_dir ON movies(directory_path);
+
+            CREATE TABLE IF NOT EXISTS collections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                description TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS movie_collections (
+                movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+                collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                PRIMARY KEY (movie_id, collection_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -105,6 +126,7 @@ impl Database {
         Self::ensure_column_exists(&conn, "movies", "poster_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "movies", "tmdb_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "movies", "overview", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column_exists(&conn, "movies", "is_missing", "INTEGER NOT NULL DEFAULT 0")?;
         conn.execute(
             "UPDATE movies SET tmdb_id = 'movie/' || CAST(tmdb_id AS TEXT)
              WHERE tmdb_id IS NOT NULL AND typeof(tmdb_id) = 'integer'",
@@ -232,20 +254,33 @@ impl Database {
         let tx = conn.transaction()?;
 
         let mut existing_paths: HashSet<String> = HashSet::new();
+        let mut already_missing: HashSet<String> = HashSet::new();
         {
-            let mut stmt = tx.prepare("SELECT file_path FROM movies WHERE directory_path = ?1")?;
-            let rows = stmt.query_map(params![dir_path], |row| row.get::<_, String>(0))?;
+            let mut stmt =
+                tx.prepare("SELECT file_path, is_missing FROM movies WHERE directory_path = ?1")?;
+            let rows = stmt.query_map(params![dir_path], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? != 0))
+            })?;
             for row in rows {
-                existing_paths.insert(row?);
+                let (path, is_missing) = row?;
+                existing_paths.insert(path.clone());
+                if is_missing {
+                    already_missing.insert(path);
+                }
             }
         }
 
         let found_paths: HashSet<&str> = found.iter().map(|m| m.file_path.as_str()).collect();
-        let mut removed = 0usize;
+        let mut newly_missing = 0usize;
         for old_path in &existing_paths {
             if !found_paths.contains(old_path.as_str()) {
-                tx.execute("DELETE FROM movies WHERE file_path = ?1", params![old_path])?;
-                removed += 1;
+                if !already_missing.contains(old_path) {
+                    newly_missing += 1;
+                }
+                tx.execute(
+                    "UPDATE movies SET is_missing = 1 WHERE file_path = ?1",
+                    params![old_path],
+                )?;
             }
         }
 
@@ -255,12 +290,13 @@ impl Database {
                 "
                 INSERT INTO movies (
                     title, year, file_name, file_path, directory_path,
-                    extension, file_size, added_at
+                    extension, file_size, added_at, is_missing
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
                 ON CONFLICT(file_path) DO UPDATE SET
                     file_size = excluded.file_size,
-                    directory_path = excluded.directory_path
+                    directory_path = excluded.directory_path,
+                    is_missing = 0
                 ",
             )?;
 
@@ -282,7 +318,7 @@ impl Database {
         }
 
         tx.commit()?;
-        Ok((newly_added, removed))
+        Ok((newly_added, newly_missing))
     }
 
     /// Queries movies matching the search, filter, and sort criteria.
@@ -291,7 +327,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT id, title, year, country, file_name, file_path, directory_path,
                     extension, file_size, added_at, thumbnail_path, poster_path,
-                    tmdb_id, overview, watched, notes
+                    tmdb_id, overview, watched, notes, is_missing
              FROM movies
              WHERE 1 = 1",
         );
@@ -320,6 +356,10 @@ impl Database {
 
         if query.watched_only == Some(true) {
             sql.push_str(" AND watched = 1");
+        }
+
+        if query.missing_only == Some(true) {
+            sql.push_str(" AND is_missing = 1");
         }
 
         let order_clause = match (query.sort_by, query.sort_dir) {
@@ -449,18 +489,25 @@ impl Database {
         if trimmed_title.is_empty() {
             return Err(AppError::InvalidInput("movie title cannot be empty".into()));
         }
+        let clean_tmdb_id = input
+            .tmdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let conn = self.lock_conn();
         conn.execute(
             "
             INSERT INTO movies (
-                title, year, country, file_name, file_path, directory_path,
+                title, year, country, tmdb_id, overview, file_name, file_path, directory_path,
                 extension, file_size, added_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(file_path) DO UPDATE SET
                 title = excluded.title,
                 year = excluded.year,
                 country = excluded.country,
+                tmdb_id = COALESCE(excluded.tmdb_id, tmdb_id),
+                overview = CASE WHEN excluded.overview != '' THEN excluded.overview ELSE overview END,
                 file_size = excluded.file_size,
                 directory_path = excluded.directory_path
             ",
@@ -468,6 +515,8 @@ impl Database {
                 trimmed_title,
                 input.year,
                 input.country.trim(),
+                clean_tmdb_id,
+                input.overview.trim(),
                 input.file_name,
                 input.file_path,
                 input.directory_path,
@@ -483,10 +532,190 @@ impl Database {
         )?;
         Ok(id)
     }
+
+    /// Returns `(id, file_path, is_missing)` for every movie in the database.
+    pub fn list_all_movie_paths(&self) -> Result<Vec<(i64, String, bool)>, AppError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT id, file_path, is_missing FROM movies")?;
+        let rows = stmt.query_map([], |row| {
+            let missing_int: i32 = row.get(2)?;
+            Ok((row.get(0)?, row.get(1)?, missing_int != 0))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Batch-updates `is_missing` flags for movies whose existence status changed.
+    pub fn update_missing_statuses(&self, updates: &[(i64, bool)]) -> Result<(), AppError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE movies SET is_missing = ?1 WHERE id = ?2")?;
+            for &(movie_id, is_missing) in updates {
+                stmt.execute(params![i32::from(is_missing), movie_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes a single movie record from the database.
+    pub fn delete_movie(&self, movie_id: i64) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM movies WHERE id = ?1", params![movie_id])?;
+        Ok(())
+    }
+
+    /// Removes all movies currently marked as missing and returns the count removed.
+    pub fn remove_missing_movies(&self) -> Result<usize, AppError> {
+        let conn = self.lock_conn();
+        let removed = conn.execute("DELETE FROM movies WHERE is_missing = 1", [])?;
+        Ok(removed)
+    }
+
+    /// Lists all user-defined collections ordered by name, along with their movie counts.
+    pub fn list_collections(&self) -> Result<Vec<Collection>, AppError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "
+            SELECT c.id, c.name, c.description, c.created_at, COUNT(mc.movie_id) AS movie_count
+            FROM collections c
+            LEFT JOIN movie_collections mc ON mc.collection_id = c.id
+            GROUP BY c.id
+            ORDER BY c.name COLLATE NOCASE ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Collection {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                created_at: row.get(3)?,
+                movie_count: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Creates a new movie collection.
+    pub fn create_collection(&self, name: &str) -> Result<Collection, AppError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "collection name cannot be empty".into(),
+            ));
+        }
+        let now = current_unix_timestamp();
+        let conn = self.lock_conn();
+
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM collections WHERE name = ?1 COLLATE NOCASE)",
+                params![trimmed_name],
+                |row| row.get(0),
+            )?;
+        if exists {
+            return Err(AppError::InvalidInput(format!(
+                "collection \"{trimmed_name}\" already exists"
+            )));
+        }
+
+        conn.execute(
+            "INSERT INTO collections (name, description, created_at) VALUES (?1, '', ?2)",
+            params![trimmed_name, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Collection {
+            id,
+            name: trimmed_name.to_string(),
+            description: String::new(),
+            created_at: now,
+            movie_count: 0,
+        })
+    }
+
+    /// Updates an existing collection's name.
+    pub fn update_collection(&self, id: i64, name: &str) -> Result<(), AppError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "collection name cannot be empty".into(),
+            ));
+        }
+        let conn = self.lock_conn();
+
+        let conflict: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE name = ?1 COLLATE NOCASE AND id != ?2)",
+            params![trimmed_name, id],
+            |row| row.get(0),
+        )?;
+        if conflict {
+            return Err(AppError::InvalidInput(format!(
+                "collection \"{trimmed_name}\" already exists"
+            )));
+        }
+
+        let affected = conn.execute(
+            "UPDATE collections SET name = ?1 WHERE id = ?2",
+            params![trimmed_name, id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::InvalidInput("collection not found".into()));
+        }
+        Ok(())
+    }
+
+    /// Deletes a collection by ID.
+    pub fn delete_collection(&self, id: i64) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Retrieves a stored application setting by key.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+    }
+
+    /// Sets or clears an application setting. Empty values remove the key.
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
+        let trimmed = value.trim();
+        let conn = self.lock_conn();
+        if trimmed.is_empty() {
+            conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        } else {
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, trimmed],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Returns the configured TMDB API key, if any.
+    pub fn get_tmdb_api_key(&self) -> Result<Option<String>, AppError> {
+        self.get_setting("tmdb_api_key")
+    }
+
+    /// Saves or clears the TMDB API key.
+    pub fn set_tmdb_api_key(&self, api_key: &str) -> Result<(), AppError> {
+        self.set_setting("tmdb_api_key", api_key)
+    }
 }
 
 fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
     let watched_int: i32 = row.get(14)?;
+    let missing_int: i32 = row.get(16)?;
     let tmdb_id = match row.get::<_, Option<rusqlite::types::Value>>(12)? {
         Some(rusqlite::types::Value::Text(s)) if !s.trim().is_empty() => Some(s),
         Some(rusqlite::types::Value::Integer(n)) => Some(format!("movie/{n}")),
@@ -509,6 +738,7 @@ fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
         overview: row.get(13)?,
         watched: watched_int != 0,
         notes: row.get(15)?,
+        is_missing: missing_int != 0,
     })
 }
 
@@ -592,10 +822,61 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].title, "Zebra");
 
-        let (added2, removed2) = db
+        let (added2, missing2) = db
             .upsert_scanned_movies("C:/Movies", &[sample_media("Alpha", 200)])
             .unwrap();
-        assert_eq!((added2, removed2), (0, 1));
+        assert_eq!((added2, missing2), (0, 1));
+
+        let missing_movies = db
+            .query_movies(&MovieQuery {
+                missing_only: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(missing_movies.len(), 1);
+        assert_eq!(missing_movies[0].title, "Zebra");
+        assert!(missing_movies[0].is_missing);
+
+        assert_eq!(db.remove_missing_movies().unwrap(), 1);
+        assert_eq!(db.query_movies(&MovieQuery::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_status_updates_and_delete_work() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db
+            .add_individual_movie(&IndividualMovieInput {
+                title: "Dune".to_string(),
+                year: Some(2021),
+                country: String::new(),
+                tmdb_id: None,
+                overview: String::new(),
+                file_name: "Dune.mkv".to_string(),
+                file_path: "E:/Movies/Dune.mkv".to_string(),
+                directory_path: "E:/Movies".to_string(),
+                extension: "mkv".to_string(),
+                file_size: 4_000_000,
+                added_at: 1_700_000_000,
+            })
+            .unwrap();
+
+        assert_eq!(
+            db.list_all_movie_paths().unwrap(),
+            vec![(id, "E:/Movies/Dune.mkv".to_string(), false)]
+        );
+
+        db.update_missing_statuses(&[(id, true)]).unwrap();
+        let missing = db
+            .query_movies(&MovieQuery {
+                missing_only: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].is_missing);
+
+        db.delete_movie(id).unwrap();
+        assert!(db.query_movies(&MovieQuery::default()).unwrap().is_empty());
     }
 
     #[test]
@@ -606,6 +887,8 @@ mod tests {
                 title: "Parasite".to_string(),
                 year: Some(2019),
                 country: "South Korea".to_string(),
+                tmdb_id: None,
+                overview: String::new(),
                 file_name: "Parasite.2019.mkv".to_string(),
                 file_path: "D:/Standalone/Parasite.2019.mkv".to_string(),
                 directory_path: "D:/Standalone".to_string(),
@@ -645,5 +928,48 @@ mod tests {
         .unwrap();
         let with_tmdb = db.list_movies_with_tmdb_id().unwrap();
         assert_eq!(with_tmdb, vec![(id, "movie/496243".to_string())]);
+    }
+
+    #[test]
+    fn collection_crud_and_tmdb_api_key_settings_work() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Initially empty
+        assert!(db.list_collections().unwrap().is_empty());
+        assert_eq!(db.get_tmdb_api_key().unwrap(), None);
+
+        // Create collections
+        let sci_fi = db.create_collection("Sci-Fi").unwrap();
+        assert_eq!(sci_fi.name, "Sci-Fi");
+
+        // Duplicate name (case-insensitive) fails
+        assert!(db.create_collection("sci-fi").is_err());
+        // Empty name fails
+        assert!(db.create_collection("   ").is_err());
+
+        let action = db.create_collection("Action").unwrap();
+        let all = db.list_collections().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "Action");
+        assert_eq!(all[1].name, "Sci-Fi");
+
+        // Update collection
+        db.update_collection(sci_fi.id, "Science Fiction").unwrap();
+        assert!(db.update_collection(action.id, "science fiction").is_err());
+
+        let updated = db.list_collections().unwrap();
+        assert_eq!(updated[1].name, "Science Fiction");
+
+        // Delete collection
+        db.delete_collection(action.id).unwrap();
+        assert_eq!(db.list_collections().unwrap().len(), 1);
+
+        // TMDB API key setting
+        db.set_tmdb_api_key("  test-key-123  ").unwrap();
+        assert_eq!(db.get_tmdb_api_key().unwrap(), Some("test-key-123".into()));
+
+        // Clearing with whitespace removes the setting
+        db.set_tmdb_api_key("   ").unwrap();
+        assert_eq!(db.get_tmdb_api_key().unwrap(), None);
     }
 }
