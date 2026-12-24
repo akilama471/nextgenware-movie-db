@@ -7,6 +7,7 @@ pub struct Movie {
     pub id: i64,
     pub title: String,
     pub year: Option<i32>,
+    pub country: String,
     pub file_name: String,
     pub file_path: String,
     #[allow(dead_code)]

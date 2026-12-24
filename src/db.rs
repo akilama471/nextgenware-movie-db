@@ -21,6 +21,20 @@ pub struct ScannedMedia {
     pub added_at: i64,
 }
 
+/// Metadata for an individually added movie file.
+#[derive(Debug, Clone)]
+pub struct IndividualMovieInput {
+    pub title: String,
+    pub year: Option<i32>,
+    pub country: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub directory_path: String,
+    pub extension: String,
+    pub file_size: i64,
+    pub added_at: i64,
+}
+
 /// Thread-safe SQLite database wrapper for the movie library.
 pub struct Database {
     conn: Mutex<Connection>,
@@ -66,6 +80,7 @@ impl Database {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 year INTEGER,
+                country TEXT NOT NULL DEFAULT '',
                 file_name TEXT NOT NULL,
                 file_path TEXT NOT NULL UNIQUE,
                 directory_path TEXT NOT NULL,
@@ -82,6 +97,28 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_movies_dir ON movies(directory_path);
             ",
         )?;
+
+        Self::ensure_column_exists(&conn, "movies", "country", "TEXT NOT NULL DEFAULT ''")?;
+        Ok(())
+    }
+
+    fn ensure_column_exists(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), AppError> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name.eq_ignore_ascii_case(column));
+        if !exists {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -241,7 +278,7 @@ impl Database {
     pub fn query_movies(&self, query: &MovieQuery) -> Result<Vec<Movie>, AppError> {
         let conn = self.lock_conn();
         let mut sql = String::from(
-            "SELECT id, title, year, file_name, file_path, directory_path,
+            "SELECT id, title, year, country, file_name, file_path, directory_path,
                     extension, file_size, added_at, thumbnail_path, watched, notes
              FROM movies
              WHERE 1 = 1",
@@ -253,7 +290,10 @@ impl Database {
             && !search.is_empty()
         {
             let pattern = format!("%{}%", escape_like(search));
-            sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\')");
+            sql.push_str(
+                " AND (title LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\' OR country LIKE ? ESCAPE '\\')",
+            );
+            bind_values.push(rusqlite::types::Value::Text(pattern.clone()));
             bind_values.push(rusqlite::types::Value::Text(pattern.clone()));
             bind_values.push(rusqlite::types::Value::Text(pattern));
         }
@@ -319,12 +359,13 @@ impl Database {
         Ok(())
     }
 
-    /// Updates editable metadata (title, year, notes) for a movie.
+    /// Updates editable metadata (title, year, country, notes) for a movie.
     pub fn update_movie_details(
         &self,
         movie_id: i64,
         title: &str,
         year: Option<i32>,
+        country: &str,
         notes: &str,
     ) -> Result<(), AppError> {
         let trimmed = title.trim();
@@ -333,28 +374,70 @@ impl Database {
         }
         let conn = self.lock_conn();
         conn.execute(
-            "UPDATE movies SET title = ?1, year = ?2, notes = ?3 WHERE id = ?4",
-            params![trimmed, year, notes, movie_id],
+            "UPDATE movies SET title = ?1, year = ?2, country = ?3, notes = ?4 WHERE id = ?5",
+            params![trimmed, year, country.trim(), notes, movie_id],
         )?;
         Ok(())
+    }
+
+    /// Inserts or updates a single movie added directly by the user and returns its row ID.
+    pub fn add_individual_movie(&self, input: &IndividualMovieInput) -> Result<i64, AppError> {
+        let trimmed_title = input.title.trim();
+        if trimmed_title.is_empty() {
+            return Err(AppError::InvalidInput("movie title cannot be empty".into()));
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "
+            INSERT INTO movies (
+                title, year, country, file_name, file_path, directory_path,
+                extension, file_size, added_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(file_path) DO UPDATE SET
+                title = excluded.title,
+                year = excluded.year,
+                country = excluded.country,
+                file_size = excluded.file_size,
+                directory_path = excluded.directory_path
+            ",
+            params![
+                trimmed_title,
+                input.year,
+                input.country.trim(),
+                input.file_name,
+                input.file_path,
+                input.directory_path,
+                input.extension,
+                input.file_size,
+                input.added_at,
+            ],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM movies WHERE file_path = ?1",
+            params![input.file_path],
+            |row| row.get(0),
+        )?;
+        Ok(id)
     }
 }
 
 fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
-    let watched_int: i32 = row.get(10)?;
+    let watched_int: i32 = row.get(11)?;
     Ok(Movie {
         id: row.get(0)?,
         title: row.get(1)?,
         year: row.get(2)?,
-        file_name: row.get(3)?,
-        file_path: row.get(4)?,
-        directory_path: row.get(5)?,
-        extension: row.get(6)?,
-        file_size: row.get(7)?,
-        added_at: row.get(8)?,
-        thumbnail_path: row.get(9)?,
+        country: row.get(3)?,
+        file_name: row.get(4)?,
+        file_path: row.get(5)?,
+        directory_path: row.get(6)?,
+        extension: row.get(7)?,
+        file_size: row.get(8)?,
+        added_at: row.get(9)?,
+        thumbnail_path: row.get(10)?,
         watched: watched_int != 0,
-        notes: row.get(11)?,
+        notes: row.get(12)?,
     })
 }
 
@@ -442,5 +525,40 @@ mod tests {
             .upsert_scanned_movies("C:/Movies", &[sample_media("Alpha", 200)])
             .unwrap();
         assert_eq!((added2, removed2), (0, 1));
+    }
+
+    #[test]
+    fn individual_movie_and_country_migration_works() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db
+            .add_individual_movie(&IndividualMovieInput {
+                title: "Parasite".to_string(),
+                year: Some(2019),
+                country: "South Korea".to_string(),
+                file_name: "Parasite.2019.mkv".to_string(),
+                file_path: "D:/Standalone/Parasite.2019.mkv".to_string(),
+                directory_path: "D:/Standalone".to_string(),
+                extension: "mkv".to_string(),
+                file_size: 2_500_000,
+                added_at: 1_700_000_000,
+            })
+            .unwrap();
+        assert!(id > 0);
+
+        let movies = db
+            .query_movies(&MovieQuery {
+                search: Some("Korea".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].country, "South Korea");
+        assert_eq!(movies[0].year, Some(2019));
+
+        db.update_movie_details(id, "Parasite", Some(2019), "Korea", "Best Picture")
+            .unwrap();
+        let updated = db.query_movies(&MovieQuery::default()).unwrap();
+        assert_eq!(updated[0].country, "Korea");
+        assert_eq!(updated[0].notes, "Best Picture");
     }
 }
