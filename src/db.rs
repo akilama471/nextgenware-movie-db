@@ -6,7 +6,50 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::AppError;
-use crate::models::{Collection, Movie, MovieQuery, SortDirection, SortField, WatchedDirectory};
+use crate::models::{
+    Collection, Genre, Language, Movie, MovieQuery, SortDirection, SortField, WatchedDirectory,
+};
+
+const PREDEFINED_GENRES: [&str; 18] = [
+    "Action",
+    "Adventure",
+    "Animation",
+    "Comedy",
+    "Crime",
+    "Documentary",
+    "Drama",
+    "Family",
+    "Fantasy",
+    "History",
+    "Horror",
+    "Music",
+    "Mystery",
+    "Romance",
+    "Science Fiction",
+    "Thriller",
+    "War",
+    "Western",
+];
+
+const PREDEFINED_LANGUAGES: [&str; 17] = [
+    "English",
+    "Sinhala",
+    "Tamil",
+    "Hindi",
+    "Spanish",
+    "French",
+    "German",
+    "Italian",
+    "Japanese",
+    "Korean",
+    "Chinese",
+    "Arabic",
+    "Portuguese",
+    "Russian",
+    "Thai",
+    "Malayalam",
+    "Telugu",
+];
 
 /// Scanned media metadata ready to be persisted into SQLite.
 #[derive(Debug, Clone)]
@@ -119,6 +162,16 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS genres (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE
+            );
+
+            CREATE TABLE IF NOT EXISTS languages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE
+            );
             ",
         )?;
 
@@ -131,6 +184,37 @@ impl Database {
             "UPDATE movies SET tmdb_id = 'movie/' || CAST(tmdb_id AS TEXT)
              WHERE tmdb_id IS NOT NULL AND typeof(tmdb_id) = 'integer'",
             [],
+        )?;
+
+        Self::seed_predefined_list(&conn, "genres", "genres_seeded", &PREDEFINED_GENRES)?;
+        Self::seed_predefined_list(&conn, "languages", "languages_seeded", &PREDEFINED_LANGUAGES)?;
+        Ok(())
+    }
+
+    fn seed_predefined_list(
+        conn: &Connection,
+        table: &str,
+        flag_key: &str,
+        defaults: &[&str],
+    ) -> Result<(), AppError> {
+        let already_seeded: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![flag_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already_seeded.is_some() {
+            return Ok(());
+        }
+
+        let insert_sql = format!("INSERT OR IGNORE INTO {table} (name) VALUES (?1)");
+        for item in defaults {
+            conn.execute(&insert_sql, params![item])?;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, '1')",
+            params![flag_key],
         )?;
         Ok(())
     }
@@ -711,6 +795,130 @@ impl Database {
     pub fn set_tmdb_api_key(&self, api_key: &str) -> Result<(), AppError> {
         self.set_setting("tmdb_api_key", api_key)
     }
+
+    /// Lists all configured genres ordered by name.
+    pub fn list_genres(&self) -> Result<Vec<Genre>, AppError> {
+        self.list_named_rows("genres", |id, name| Genre { id, name })
+    }
+
+    /// Creates a new genre.
+    pub fn create_genre(&self, name: &str) -> Result<Genre, AppError> {
+        let (id, trimmed) = self.create_named_row("genres", "genre", name)?;
+        Ok(Genre { id, name: trimmed })
+    }
+
+    /// Updates an existing genre's name.
+    pub fn update_genre(&self, id: i64, name: &str) -> Result<(), AppError> {
+        self.update_named_row("genres", "genre", id, name)
+    }
+
+    /// Deletes a genre by ID.
+    pub fn delete_genre(&self, id: i64) -> Result<(), AppError> {
+        self.delete_named_row("genres", id)
+    }
+
+    /// Lists all configured languages ordered by name.
+    pub fn list_languages(&self) -> Result<Vec<Language>, AppError> {
+        self.list_named_rows("languages", |id, name| Language { id, name })
+    }
+
+    /// Creates a new language.
+    pub fn create_language(&self, name: &str) -> Result<Language, AppError> {
+        let (id, trimmed) = self.create_named_row("languages", "language", name)?;
+        Ok(Language { id, name: trimmed })
+    }
+
+    /// Updates an existing language's name.
+    pub fn update_language(&self, id: i64, name: &str) -> Result<(), AppError> {
+        self.update_named_row("languages", "language", id, name)
+    }
+
+    /// Deletes a language by ID.
+    pub fn delete_language(&self, id: i64) -> Result<(), AppError> {
+        self.delete_named_row("languages", id)
+    }
+
+    fn list_named_rows<T>(
+        &self,
+        table: &str,
+        map_fn: impl Fn(i64, String) -> T,
+    ) -> Result<Vec<T>, AppError> {
+        let conn = self.lock_conn();
+        let sql = format!("SELECT id, name FROM {table} ORDER BY name COLLATE NOCASE ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let name: String = row.get(1)?;
+            Ok(map_fn(id, name))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    fn create_named_row(
+        &self,
+        table: &str,
+        entity_label: &str,
+        name: &str,
+    ) -> Result<(i64, String), AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "{entity_label} name cannot be empty"
+            )));
+        }
+        let conn = self.lock_conn();
+        let exists_sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {table} WHERE name = ?1 COLLATE NOCASE)"
+        );
+        let exists: bool = conn.query_row(&exists_sql, params![trimmed], |row| row.get(0))?;
+        if exists {
+            return Err(AppError::InvalidInput(format!(
+                "{entity_label} \"{trimmed}\" already exists"
+            )));
+        }
+        let insert_sql = format!("INSERT INTO {table} (name) VALUES (?1)");
+        conn.execute(&insert_sql, params![trimmed])?;
+        Ok((conn.last_insert_rowid(), trimmed.to_string()))
+    }
+
+    fn update_named_row(
+        &self,
+        table: &str,
+        entity_label: &str,
+        id: i64,
+        name: &str,
+    ) -> Result<(), AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "{entity_label} name cannot be empty"
+            )));
+        }
+        let conn = self.lock_conn();
+        let conflict_sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {table} WHERE name = ?1 COLLATE NOCASE AND id != ?2)"
+        );
+        let conflict: bool =
+            conn.query_row(&conflict_sql, params![trimmed, id], |row| row.get(0))?;
+        if conflict {
+            return Err(AppError::InvalidInput(format!(
+                "{entity_label} \"{trimmed}\" already exists"
+            )));
+        }
+        let update_sql = format!("UPDATE {table} SET name = ?1 WHERE id = ?2");
+        let affected = conn.execute(&update_sql, params![trimmed, id])?;
+        if affected == 0 {
+            return Err(AppError::InvalidInput(format!("{entity_label} not found")));
+        }
+        Ok(())
+    }
+
+    fn delete_named_row(&self, table: &str, id: i64) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        let delete_sql = format!("DELETE FROM {table} WHERE id = ?1");
+        conn.execute(&delete_sql, params![id])?;
+        Ok(())
+    }
 }
 
 fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
@@ -971,5 +1179,40 @@ mod tests {
         // Clearing with whitespace removes the setting
         db.set_tmdb_api_key("   ").unwrap();
         assert_eq!(db.get_tmdb_api_key().unwrap(), None);
+    }
+
+    #[test]
+    fn predefined_genres_and_languages_crud_works() {
+        let db = Database::open_in_memory().unwrap();
+
+        let genres = db.list_genres().unwrap();
+        assert_eq!(genres.len(), PREDEFINED_GENRES.len());
+        assert!(genres.iter().any(|g| g.name == "Action"));
+
+        let languages = db.list_languages().unwrap();
+        assert_eq!(languages.len(), PREDEFINED_LANGUAGES.len());
+        assert!(languages.iter().any(|l| l.name == "English"));
+        assert!(languages.iter().any(|l| l.name == "Sinhala"));
+
+        // Create, duplicate check, update, delete genre
+        let noir = db.create_genre("Film Noir").unwrap();
+        assert!(db.create_genre("film noir").is_err());
+        db.update_genre(noir.id, "Neo-Noir").unwrap();
+        assert!(db.list_genres().unwrap().iter().any(|g| g.name == "Neo-Noir"));
+        db.delete_genre(noir.id).unwrap();
+        assert!(!db.list_genres().unwrap().iter().any(|g| g.id == noir.id));
+
+        // Create, duplicate check, update, delete language
+        let dutch = db.create_language("Dutch").unwrap();
+        assert!(db.create_language("dutch").is_err());
+        db.update_language(dutch.id, "Flemish").unwrap();
+        assert!(
+            db.list_languages()
+                .unwrap()
+                .iter()
+                .any(|l| l.name == "Flemish")
+        );
+        db.delete_language(dutch.id).unwrap();
+        assert!(!db.list_languages().unwrap().iter().any(|l| l.id == dutch.id));
     }
 }
