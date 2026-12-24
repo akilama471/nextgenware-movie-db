@@ -27,6 +27,8 @@ pub struct IndividualMovieInput {
     pub title: String,
     pub year: Option<i32>,
     pub country: String,
+    pub tmdb_id: Option<String>,
+    pub overview: String,
     pub file_name: String,
     pub file_path: String,
     pub directory_path: String,
@@ -449,18 +451,25 @@ impl Database {
         if trimmed_title.is_empty() {
             return Err(AppError::InvalidInput("movie title cannot be empty".into()));
         }
+        let clean_tmdb_id = input
+            .tmdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let conn = self.lock_conn();
         conn.execute(
             "
             INSERT INTO movies (
-                title, year, country, file_name, file_path, directory_path,
+                title, year, country, tmdb_id, overview, file_name, file_path, directory_path,
                 extension, file_size, added_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(file_path) DO UPDATE SET
                 title = excluded.title,
                 year = excluded.year,
                 country = excluded.country,
+                tmdb_id = COALESCE(excluded.tmdb_id, tmdb_id),
+                overview = CASE WHEN excluded.overview != '' THEN excluded.overview ELSE overview END,
                 file_size = excluded.file_size,
                 directory_path = excluded.directory_path
             ",
@@ -468,6 +477,8 @@ impl Database {
                 trimmed_title,
                 input.year,
                 input.country.trim(),
+                clean_tmdb_id,
+                input.overview.trim(),
                 input.file_name,
                 input.file_path,
                 input.directory_path,
@@ -606,6 +617,8 @@ mod tests {
                 title: "Parasite".to_string(),
                 year: Some(2019),
                 country: "South Korea".to_string(),
+                tmdb_id: None,
+                overview: String::new(),
                 file_name: "Parasite.2019.mkv".to_string(),
                 file_path: "D:/Standalone/Parasite.2019.mkv".to_string(),
                 directory_path: "D:/Standalone".to_string(),
