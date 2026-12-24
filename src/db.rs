@@ -371,13 +371,13 @@ impl Database {
         Ok(())
     }
 
-    /// Returns movies that have not yet been matched with TMDB (`tmdb_id IS NULL`).
-    pub fn list_movies_missing_tmdb(&self) -> Result<Vec<(i64, String, Option<i32>)>, AppError> {
+    /// Returns movies that have a `tmdb_id` set (`tmdb_id IS NOT NULL AND TRIM(tmdb_id) != ''`).
+    pub fn list_movies_with_tmdb_id(&self) -> Result<Vec<(i64, String)>, AppError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, year FROM movies WHERE tmdb_id IS NULL",
+            "SELECT id, tmdb_id FROM movies WHERE tmdb_id IS NOT NULL AND TRIM(tmdb_id) != ''",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     }
 
@@ -631,5 +631,19 @@ mod tests {
         let updated = db.query_movies(&MovieQuery::default()).unwrap();
         assert_eq!(updated[0].country, "Korea");
         assert_eq!(updated[0].notes, "Best Picture");
+
+        assert!(db.list_movies_with_tmdb_id().unwrap().is_empty());
+        db.update_tmdb_match(
+            id,
+            Some("movie/496243"),
+            Some("Parasite"),
+            Some(2019),
+            Some("KR"),
+            "Overview",
+            None,
+        )
+        .unwrap();
+        let with_tmdb = db.list_movies_with_tmdb_id().unwrap();
+        assert_eq!(with_tmdb, vec![(id, "movie/496243".to_string())]);
     }
 }
