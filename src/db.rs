@@ -88,6 +88,9 @@ impl Database {
                 file_size INTEGER NOT NULL,
                 added_at INTEGER NOT NULL,
                 thumbnail_path TEXT,
+                poster_path TEXT,
+                tmdb_id INTEGER,
+                overview TEXT NOT NULL DEFAULT '',
                 watched INTEGER NOT NULL DEFAULT 0,
                 notes TEXT NOT NULL DEFAULT ''
             );
@@ -99,6 +102,9 @@ impl Database {
         )?;
 
         Self::ensure_column_exists(&conn, "movies", "country", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column_exists(&conn, "movies", "poster_path", "TEXT")?;
+        Self::ensure_column_exists(&conn, "movies", "tmdb_id", "INTEGER")?;
+        Self::ensure_column_exists(&conn, "movies", "overview", "TEXT NOT NULL DEFAULT ''")?;
         Ok(())
     }
 
@@ -279,7 +285,8 @@ impl Database {
         let conn = self.lock_conn();
         let mut sql = String::from(
             "SELECT id, title, year, country, file_name, file_path, directory_path,
-                    extension, file_size, added_at, thumbnail_path, watched, notes
+                    extension, file_size, added_at, thumbnail_path, poster_path,
+                    tmdb_id, overview, watched, notes
              FROM movies
              WHERE 1 = 1",
         );
@@ -359,6 +366,52 @@ impl Database {
         Ok(())
     }
 
+    /// Returns movies that have not yet been matched with TMDB (`tmdb_id IS NULL`).
+    pub fn list_movies_missing_tmdb(&self) -> Result<Vec<(i64, String, Option<i32>)>, AppError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, year FROM movies WHERE tmdb_id IS NULL",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Saves matched TMDB metadata (ID, title, year, overview, cached poster) for a movie.
+    pub fn update_tmdb_match(
+        &self,
+        movie_id: i64,
+        tmdb_id: Option<i64>,
+        title: Option<&str>,
+        year: Option<i32>,
+        overview: &str,
+        poster_path: Option<&str>,
+    ) -> Result<(), AppError> {
+        let conn = self.lock_conn();
+        if let Some(new_title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            conn.execute(
+                "UPDATE movies
+                 SET tmdb_id = ?1,
+                     title = ?2,
+                     year = COALESCE(?3, year),
+                     overview = ?4,
+                     poster_path = COALESCE(?5, poster_path)
+                 WHERE id = ?6",
+                params![tmdb_id, new_title, year, overview, poster_path, movie_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE movies
+                 SET tmdb_id = ?1,
+                     year = COALESCE(?2, year),
+                     overview = ?3,
+                     poster_path = COALESCE(?4, poster_path)
+                 WHERE id = ?5",
+                params![tmdb_id, year, overview, poster_path, movie_id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Updates editable metadata (title, year, country, notes) for a movie.
     pub fn update_movie_details(
         &self,
@@ -423,7 +476,7 @@ impl Database {
 }
 
 fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
-    let watched_int: i32 = row.get(11)?;
+    let watched_int: i32 = row.get(14)?;
     Ok(Movie {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -436,8 +489,11 @@ fn map_movie_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
         file_size: row.get(8)?,
         added_at: row.get(9)?,
         thumbnail_path: row.get(10)?,
+        poster_path: row.get(11)?,
+        tmdb_id: row.get(12)?,
+        overview: row.get(13)?,
         watched: watched_int != 0,
-        notes: row.get(12)?,
+        notes: row.get(15)?,
     })
 }
 

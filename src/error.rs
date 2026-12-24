@@ -13,6 +13,9 @@ pub enum AppError {
     #[error("watcher error: {0}")]
     Notify(#[from] notify::Error),
 
+    #[error("network error: {0}")]
+    Http(#[from] reqwest::Error),
+
     #[error("{0}")]
     InvalidInput(String),
 }
