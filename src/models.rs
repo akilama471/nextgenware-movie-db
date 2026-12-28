@@ -46,6 +46,20 @@ pub struct Collection {
     pub movie_count: i64,
 }
 
+/// A movie genre configured in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Genre {
+    pub id: i64,
+    pub name: String,
+}
+
+/// A movie language configured in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Language {
+    pub id: i64,
+    pub name: String,
+}
+
 /// Field used to sort the movie library.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortField {
